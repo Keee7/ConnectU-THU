@@ -18,7 +18,7 @@ from typing import Any
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
-CORE_PATH = PROJECT_DIR / "campus-auth.py"
+CORE_PATH = PROJECT_DIR / "ConnectU.py"
 DEFAULT_SCHOOLS_DIR = PROJECT_DIR / "schools"
 HELP_EPILOG = """\
 工作流程：
@@ -73,7 +73,7 @@ DEFAULT_MFA = {
 def load_core() -> Any:
     if not CORE_PATH.is_file():
         raise RuntimeError(f"找不到核心脚本：{CORE_PATH}")
-    spec = importlib.util.spec_from_file_location("campus_auth_core", CORE_PATH)
+    spec = importlib.util.spec_from_file_location("connectu_core", CORE_PATH)
     if spec is None or spec.loader is None:
         raise RuntimeError("无法加载核心脚本")
     module = importlib.util.module_from_spec(spec)
@@ -188,7 +188,7 @@ def build_profile(
             "enabled": qr_enabled,
             "app_name": app_name,
             "default_timeout": 150,
-            "output_name": "campus-auth-qr.png",
+            "output_name": "ConnectU-qr.png",
         },
         "mfa": {
             "otp_type": DEFAULT_MFA["otp_type"],

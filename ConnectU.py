@@ -64,13 +64,13 @@ HELP_EPILOG = """\
   [username]                   可选账号参数；省略时交互输入
 
 常用示例：
-  campus-auth.py                              无参数：选择学校后登录
-  campus-auth.py help                         显示帮助
-  campus-auth.py --school hitsz               指定学校并使用账号密码
-  campus-auth.py --school hitsz --qr          指定学校并使用扫码登录
-  campus-auth.py --qr --qr-style image        只生成二维码 PNG，不绘制方块
-  campus-auth.py --list-schools               列出可用学校
-  campus-auth.py --check-config               校验配置后退出
+  ConnectU.py                                 无参数：选择学校后登录
+  ConnectU.py help                            显示帮助
+  ConnectU.py --school hitsz                  指定学校并使用账号密码
+  ConnectU.py --school hitsz --qr             指定学校并使用扫码登录
+  ConnectU.py --qr --qr-style image           只生成二维码 PNG，不绘制方块
+  ConnectU.py --list-schools                  列出可用学校
+  ConnectU.py --check-config                  校验配置后退出
 """
 
 
@@ -243,7 +243,7 @@ def load_school_profile(
 ) -> dict[str, Any]:
     selected = (
         school_id
-        or os.environ.get("CAMPUS_AUTH_SCHOOL", "")
+        or os.environ.get("CONNECTU_SCHOOL", "")
         or ""
     ).strip()
     if not selected:
@@ -1274,7 +1274,7 @@ def authenticate_password(
     print("[3/4] 提交账号密码")
     password = read_secret(
         "统一身份认证密码（输入不回显）：",
-        "CAMPUS_AUTH_PASSWORD",
+        "CONNECTU_PASSWORD",
     )
     if not password:
         raise RuntimeError("密码为空")
@@ -1380,7 +1380,7 @@ def submit_mfa(
     code = read_secret(
         f"{mfa_name(profile, account_type)}"
         "（输入不回显）：",
-        "CAMPUS_AUTH_MFA_CODE",
+        "CONNECTU_MFA_CODE",
     ).strip()
     if not code:
         raise RuntimeError("验证码为空")
@@ -1521,7 +1521,7 @@ def parse_arguments(
     )
     parser.add_argument(
         "--school",
-        default=os.environ.get("CAMPUS_AUTH_SCHOOL", ""),
+        default=os.environ.get("CONNECTU_SCHOOL", ""),
         help="学校配置 ID；只有一个配置时可省略",
     )
     parser.add_argument(
@@ -1543,7 +1543,7 @@ def parse_arguments(
     parser.add_argument(
         "username",
         nargs="?",
-        default=os.environ.get("CAMPUS_AUTH_USERNAME", ""),
+        default=os.environ.get("CONNECTU_USERNAME", ""),
         help="统一身份认证账号；省略时会交互输入",
     )
     parser.add_argument(
@@ -1663,7 +1663,7 @@ def main() -> int:
         if not sys.stdin.isatty():
             raise RuntimeError(
                 "当前不是交互终端，请通过 "
-                "CAMPUS_AUTH_USERNAME 提供账号"
+                "CONNECTU_USERNAME 提供账号"
             )
         username = input("统一身份认证账号：").strip()
     if not username:

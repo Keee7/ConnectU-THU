@@ -37,7 +37,7 @@ login_ticket_field = "lt"
 enabled = true
 app_name = "哈工大 APP"
 default_timeout = 150
-output_name = "campus-auth-qr.png"
+output_name = "ConnectU-qr.png"
 
 # CAS 二次认证类型。不同学校可在此覆盖。
 [mfa]

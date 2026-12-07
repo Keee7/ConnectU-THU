@@ -5,7 +5,7 @@
 运行只需要文件：
 
 ```text
-campus-auth.py
+ConnectU.py
 schools/hitsz.toml
 ```
 
@@ -14,29 +14,29 @@ schools/hitsz.toml
 不带任何参数运行时，会列出已有学校并让用户按数字选择：
 
 ```bash
-python3 campus-auth.py
+python3 ConnectU.py
 ```
 
 只有一个学校配置时，带其他选项可省略 `--school`：
 
 ```bash
-python3 campus-auth.py --qr
+python3 ConnectU.py --qr
 ```
 
 也可以显式指定：
 
 ```bash
-python3 campus-auth.py --school hitsz
-python3 campus-auth.py --school hitsz --qr
-python3 campus-auth.py --list-schools
+python3 ConnectU.py --school hitsz
+python3 ConnectU.py --school hitsz --qr
+python3 ConnectU.py --list-schools
 ```
 
 完整帮助：
 
 ```bash
-python3 campus-auth.py --help
+python3 ConnectU.py --help
 # 等价写法
-python3 campus-auth.py help
+python3 ConnectU.py help
 ```
 
 参数速查：
@@ -80,22 +80,22 @@ ADD_SCHOOL.md
 手动配置可以在不登录的情况下先校验：
 
 ```bash
-python3 campus-auth.py --school <id> --check-config
+python3 ConnectU.py --school <id> --check-config
 ```
 
 账号密码模式会在终端中询问账号、密码和二次认证验证码。二维码模式不需要账号密码。
 
 Windows CMD/PowerShell 下运行二维码模式时，程序会保存并自动打开
-`campus-auth-qr.png`，避免 CMD 字体把终端方块二维码拉变形。Linux、
+`ConnectU-qr.png`，避免 CMD 字体把终端方块二维码拉变形。Linux、
 TrueNAS 默认直接在终端显示二维码。
 
 常用二维码选项：
 
 ```bash
-python3 campus-auth.py --qr --qr-style dark
-python3 campus-auth.py --qr --qr-style light
-python3 campus-auth.py --qr --qr-style image
-python3 campus-auth.py --qr --qr-image ./login-qr.png
+python3 ConnectU.py --qr --qr-style dark
+python3 ConnectU.py --qr --qr-style light
+python3 ConnectU.py --qr --qr-style image
+python3 ConnectU.py --qr --qr-image ./login-qr.png
 ```
 
 ## 学校配置

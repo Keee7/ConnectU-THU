@@ -15,14 +15,14 @@
 3. 校验 TOML：
 
 ```bash
-python3 campus-auth.py --school <id> --check-config
+python3 ConnectU.py --school <id> --check-config
 ```
 
 4. 使用本人在当前终端测试：
 
 ```bash
-python3 campus-auth.py --school <id>
-python3 campus-auth.py --school <id> --qr
+python3 ConnectU.py --school <id>
+python3 ConnectU.py --school <id> --qr
 ```
 
 5. 测试成功后再填写准确的 `verified_at`，并将 `verified` 设为 `true`。
@@ -69,7 +69,7 @@ login_ticket_field = "lt"
 enabled = true
 app_name = "示例大学 APP"
 default_timeout = 150
-output_name = "campus-auth-qr.png"
+output_name = "ConnectU-qr.png"
 
 [mfa]
 otp_type = "10"
@@ -137,7 +137,7 @@ dynamic_types = ["3", "4", "5", "11", "12", "13", "15"]
 复制下面整段给一个具备文件和终端访问权限的 Coding Agent：
 
 ```text
-你正在为 campus-auth 仓库添加一个学校配置。
+你正在为 ConnectU 仓库添加一个学校配置。
 
 仓库路径：
 <填写仓库绝对路径>
@@ -150,7 +150,7 @@ dynamic_types = ["3", "4", "5", "11", "12", "13", "15"]
 先阅读：
 1. README.md
 2. ADD_SCHOOL.md
-3. campus-auth.py
+3. ConnectU.py
 4. schools/hitsz.toml
 
 你的任务：
@@ -160,11 +160,11 @@ dynamic_types = ["3", "4", "5", "11", "12", "13", "15"]
 4. 优先使用 add_school.py 的自动探测流程；你也可以从脱敏后的跳转 URL 推断
    portal_base、cas_base 和接口路径。
 5. 运行：
-   python3 campus-auth.py --school <ID> --check-config
+   python3 ConnectU.py --school <ID> --check-config
 6. 请用户在自己的交互终端运行：
-   python3 campus-auth.py --school <ID>
+   python3 ConnectU.py --school <ID>
    或：
-   python3 campus-auth.py --school <ID> --qr
+   python3 ConnectU.py --school <ID> --qr
 7. 如果失败，只根据脱敏后的错误、HTTP 状态码和页面结构定位问题；要求用户提供
    去掉 Cookie、ticket、账号、姓名和二维码令牌的诊断信息。
 8. 用户明确报告测试成功后，才填写 verified_at，并将 verified 改为 true。

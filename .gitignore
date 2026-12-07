@@ -5,7 +5,7 @@ __pycache__/
 .env
 
 # Authentication state and QR tokens must never be committed.
-campus-auth-qr.png
+ConnectU-qr.png
 login-qr.png
 *-mfa-state.json
 *.state.json
