@@ -1,12 +1,15 @@
 # 手动添加学校配置
 
-当前核心只实现以下组合：
+当前核心实现以下认证组合：
 
 - 门户：SRun
 - 统一认证：CAS
 - 密码格式：`aes-cbc-prefix64`
+- 门户：Dr.COM 旧式 `/drcom/login`
+- 门户：Dr.COM ePortal `/eportal/portal/login`
+- Dr.COM 本地账号密码与 JSONP 状态查询
 
-如果学校使用 Dr.COM、Sangfor、OIDC、OAuth 或其他密码加密方式，应先修改核心适配器，不能只复制配置。
+如果学校使用 Sangfor、OIDC、OAuth 或其他密码加密方式，应先修改核心适配器，不能只复制配置。
 
 ## 工作流程
 
@@ -101,6 +104,48 @@ hosts = ["www.bing.com", "1.1.1.1", "223.5.5.5"]
 timeout_seconds = 3
 ```
 
+### Dr.COM ePortal 模板
+
+```toml
+schema = 1
+id = "example-drcom"
+name = "示例大学 Dr.COM"
+portal_driver = "drcom"
+identity_driver = "local"
+portal_base = "http://10.20.30.40:801"
+verified_at = "2026-12-07"
+verified = false
+maintainer = "@github-name"
+
+[drcom]
+variant = "eportal"
+login_url = "http://10.20.30.40:801/eportal/portal/login"
+status_url = "http://10.20.30.40:801/drcom/chkstatus"
+login_callback = "dr1003"
+status_callback = "dr1002"
+login_method = "1"
+account_prefix = ""
+account_suffix = ""
+password_mode = "plain"
+terminal_type = "1"
+lang = "zh-cn"
+js_version = "4.1.3"
+mac = "000000000000"
+
+[connectivity]
+enabled = true
+hosts = ["www.bing.com", "1.1.1.1", "223.5.5.5"]
+timeout_seconds = 3
+```
+
+旧式 Dr.COM 只需将 `variant` 改为 `"legacy"`，并把登录地址改为
+`/drcom/login`。旧式接口还可以通过 `[drcom.extra_login]` 添加或覆盖
+`0MKKey`、`R1`、`R3`、`para` 等字段。
+
+当前 Dr.COM 驱动支持普通账号密码和可选的 Base64 密码模式，不包含需要
+学校额外密钥的 MD5 challenge 变体。若门户返回 `en_md5=1`，应提交脱敏后的
+门户脚本和接口抓包，再扩展核心。
+
 ## 字段说明
 
 | 字段 | 说明 |
@@ -129,6 +174,12 @@ timeout_seconds = 3
 | `connectivity.enabled` | 认证成功后是否检测公网连通性 |
 | `connectivity.hosts` | 需要 ping 的公网域名或 IP |
 | `connectivity.timeout_seconds` | 每个目标的 ping 超时秒数 |
+| `drcom.variant` | `eportal` 或 `legacy` |
+| `drcom.login_url` | Dr.COM 登录接口 |
+| `drcom.status_url` | Dr.COM 在线状态接口 |
+| `drcom.account_prefix` | 部分门户要求的账号前缀 |
+| `drcom.password_mode` | `plain` 或 `base64` |
+| `drcom.extra_login` | 额外或需要覆盖的登录参数 |
 
 ## 注意事项
 
@@ -162,7 +213,7 @@ timeout_seconds = 3
 4. schools/hitsz.toml
 
 你的任务：
-1. 确认该学校是否属于 SRun + CAS + aes-cbc-prefix64。
+1. 确认该学校属于 SRun + CAS，还是 Dr.COM `legacy`/`eportal`。
 2. 如果核心不支持该校的门户、认证或密码格式，停止修改配置，说明需要新增哪个适配器。
 3. 只创建或修改 schools/<ID>.toml，不修改其他学校配置。
 4. 优先使用 add_school.py 的自动探测流程；你也可以从脱敏后的跳转 URL 推断

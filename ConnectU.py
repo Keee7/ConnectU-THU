@@ -13,6 +13,7 @@ import os
 import random
 import re
 import shutil
+import socket
 import ssl
 import struct
 import subprocess
@@ -39,6 +40,7 @@ QR_BG_BLACK = "\x1b[48;2;0;0;0m"
 ANSI_RESET = "\x1b[0m"
 DEFAULT_PING_HOSTS = ("www.bing.com", "1.1.1.1", "223.5.5.5")
 PING_HOST_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$")
+DRCOM_VARIANTS = {"legacy", "eportal"}
 TITLE_LINES = (
     "       0011111000                                                                 000      0000      000",
     "     0111    0110                                                                 1110    01111     0011",
@@ -168,84 +170,119 @@ def validate_school_profile(
         raise RuntimeError(f"{label} 使用了不支持的配置版本")
     if expected_id and profile.get("id") != expected_id:
         raise RuntimeError(f"{label} 的 id 必须与文件名一致")
-    required = {
-        "portal_driver": "portal_driver",
-        "identity_driver": "identity_driver",
-        "portal_base": "portal_base",
-        "cas_base": "cas_base",
-    }
-    for key, display_name in required.items():
+    for key in ("id", "portal_driver", "identity_driver", "portal_base"):
         if not profile.get(key):
-            raise RuntimeError(f"{label} 缺少 {display_name}")
-    if profile["portal_driver"] != "srun":
+            raise RuntimeError(f"{label} 缺少 {key}")
+    portal_driver = str(profile["portal_driver"]).lower()
+    identity_driver = str(profile["identity_driver"]).lower()
+    if portal_driver == "srun":
+        if identity_driver != "cas":
+            raise RuntimeError(
+                f"{label} 的 SRun 配置必须使用 identity_driver=\"cas\""
+            )
+        if not profile.get("cas_base"):
+            raise RuntimeError(f"{label} 缺少 cas_base")
+        for section in ("portal", "identity", "password", "qr", "mfa"):
+            if not isinstance(profile.get(section), dict):
+                raise RuntimeError(f"{label} 缺少 [{section}] 配置")
+        required_values = {
+            "portal.ac_id": profile["portal"].get("ac_id"),
+            "portal.theme": profile["portal"].get("theme"),
+            "portal.sso_api": profile["portal"].get("sso_api"),
+            "portal.sso_page": profile["portal"].get("sso_page"),
+            "portal.info_api": profile["portal"].get("info_api"),
+            "identity.login_path": profile["identity"].get("login_path"),
+            "identity.cas_captcha_path": profile["identity"].get(
+                "cas_captcha_path"
+            ),
+            "identity.reauth_submit_path": profile["identity"].get(
+                "reauth_submit_path"
+            ),
+            "identity.mfa_code_path": profile["identity"].get(
+                "mfa_code_path"
+            ),
+            "password.cipher": profile["password"].get("cipher"),
+            "password.salt_field": profile["password"].get("salt_field"),
+            "password.execution_field": profile["password"].get(
+                "execution_field"
+            ),
+            "password.login_ticket_field": profile["password"].get(
+                "login_ticket_field"
+            ),
+            "mfa.otp_type": profile["mfa"].get("otp_type"),
+            "mfa.dynamic_types": profile["mfa"].get("dynamic_types"),
+            "mfa.names": profile["mfa"].get("names"),
+            "mfa.code_types": profile["mfa"].get("code_types"),
+        }
+        missing = [
+            name for name, value in required_values.items() if not value
+        ]
+        if missing:
+            raise RuntimeError(
+                f"{label} 缺少配置项：{', '.join(missing)}"
+            )
+        if profile["qr"].get("enabled", False):
+            qr_values = {
+                "identity.qr_token_path": profile["identity"].get(
+                    "qr_token_path"
+                ),
+                "identity.qr_image_path": profile["identity"].get(
+                    "qr_image_path"
+                ),
+                "identity.qr_status_path": profile["identity"].get(
+                    "qr_status_path"
+                ),
+                "qr.output_name": profile["qr"].get("output_name"),
+                "qr.app_name": profile["qr"].get("app_name"),
+            }
+            missing_qr = [
+                name for name, value in qr_values.items() if not value
+            ]
+            if missing_qr:
+                raise RuntimeError(
+                    f"{label} 缺少扫码配置项：{', '.join(missing_qr)}"
+                )
+        if profile["password"]["cipher"] != "aes-cbc-prefix64":
+            raise RuntimeError(
+                f"{label} 使用了不支持的密码加密方式："
+                f"{profile['password']['cipher']}"
+            )
+    elif portal_driver == "drcom":
+        if identity_driver != "local":
+            raise RuntimeError(
+                f"{label} 的 Dr.COM 配置必须使用 identity_driver=\"local\""
+            )
+        drcom = profile.get("drcom")
+        if not isinstance(drcom, dict):
+            raise RuntimeError(f"{label} 缺少 [drcom] 配置")
+        variant = str(drcom.get("variant", "")).lower()
+        if variant not in DRCOM_VARIANTS:
+            raise RuntimeError(
+                f"{label} 的 drcom.variant 必须是 legacy 或 eportal"
+            )
+        for key in ("login_url", "status_url"):
+            value = str(drcom.get(key) or "")
+            parsed = urllib.parse.urlsplit(value)
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.hostname
+            ):
+                raise RuntimeError(
+                    f"{label} 的 drcom.{key} 不是有效 HTTP URL"
+                )
+        password_mode = str(drcom.get("password_mode", "plain"))
+        if password_mode not in {"plain", "base64"}:
+            raise RuntimeError(
+                f"{label} 不支持 drcom.password_mode={password_mode}"
+            )
+        extra_login = drcom.get("extra_login", {})
+        if not isinstance(extra_login, dict):
+            raise RuntimeError(
+                f"{label} 的 drcom.extra_login 必须是键值表"
+            )
+    else:
         raise RuntimeError(
             f"暂不支持 portal_driver={profile['portal_driver']}"
-        )
-    if profile["identity_driver"] != "cas":
-        raise RuntimeError(
-            f"暂不支持 identity_driver={profile['identity_driver']}"
-        )
-    for section in ("portal", "identity", "password", "qr", "mfa"):
-        if not isinstance(profile.get(section), dict):
-            raise RuntimeError(f"{label} 缺少 [{section}] 配置")
-
-    required_values = {
-        "portal.ac_id": profile["portal"].get("ac_id"),
-        "portal.theme": profile["portal"].get("theme"),
-        "portal.sso_api": profile["portal"].get("sso_api"),
-        "portal.sso_page": profile["portal"].get("sso_page"),
-        "portal.info_api": profile["portal"].get("info_api"),
-        "identity.login_path": profile["identity"].get("login_path"),
-        "identity.cas_captcha_path": profile["identity"].get(
-            "cas_captcha_path"
-        ),
-        "identity.reauth_submit_path": profile["identity"].get(
-            "reauth_submit_path"
-        ),
-        "identity.mfa_code_path": profile["identity"].get(
-            "mfa_code_path"
-        ),
-        "password.cipher": profile["password"].get("cipher"),
-        "password.salt_field": profile["password"].get("salt_field"),
-        "password.execution_field": profile["password"].get(
-            "execution_field"
-        ),
-        "password.login_ticket_field": profile["password"].get(
-            "login_ticket_field"
-        ),
-        "mfa.otp_type": profile["mfa"].get("otp_type"),
-        "mfa.dynamic_types": profile["mfa"].get("dynamic_types"),
-        "mfa.names": profile["mfa"].get("names"),
-        "mfa.code_types": profile["mfa"].get("code_types"),
-    }
-    missing = [name for name, value in required_values.items() if not value]
-    if missing:
-        raise RuntimeError(f"{label} 缺少配置项：{', '.join(missing)}")
-    if profile["qr"].get("enabled", False):
-        qr_values = {
-            "identity.qr_token_path": profile["identity"].get(
-                "qr_token_path"
-            ),
-            "identity.qr_image_path": profile["identity"].get(
-                "qr_image_path"
-            ),
-            "identity.qr_status_path": profile["identity"].get(
-                "qr_status_path"
-            ),
-            "qr.output_name": profile["qr"].get("output_name"),
-            "qr.app_name": profile["qr"].get("app_name"),
-        }
-        missing_qr = [
-            name for name, value in qr_values.items() if not value
-        ]
-        if missing_qr:
-            raise RuntimeError(
-                f"{label} 缺少扫码配置项：{', '.join(missing_qr)}"
-            )
-    if profile["password"]["cipher"] != "aes-cbc-prefix64":
-        raise RuntimeError(
-            f"{label} 使用了不支持的密码加密方式："
-            f"{profile['password']['cipher']}"
         )
     connectivity = profile.get("connectivity")
     if connectivity is not None:
@@ -366,6 +403,7 @@ class Session:
             else ssl.create_default_context()
         )
         self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
             urllib.request.HTTPCookieProcessor(self.jar),
             urllib.request.HTTPSHandler(context=context),
             NoRedirect(),
@@ -899,6 +937,315 @@ def read_secret(prompt: str, environment_name: str) -> str:
             f"需要交互终端，或在当前进程设置环境变量 {environment_name}"
         )
     return getpass.getpass(prompt)
+
+
+def local_ip_for_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname
+    if not host:
+        return ""
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(2)
+            sock.connect((host, port))
+            return str(sock.getsockname()[0])
+    except OSError:
+        return ""
+
+
+def parse_jsonp_object(
+    text: str,
+    *,
+    expected_callback: str | None = None,
+) -> dict[str, Any]:
+    stripped = text.strip().lstrip("\ufeff")
+    match = re.fullmatch(
+        r"([A-Za-z_$][A-Za-z0-9_.$]*)\((.*)\)\s*;?",
+        stripped,
+        re.DOTALL,
+    )
+    if match:
+        callback = match.group(1)
+        if expected_callback and callback != expected_callback:
+            raise RuntimeError(
+                f"Dr.COM JSONP 回调不匹配：{callback}"
+            )
+        payload = match.group(2).strip()
+    else:
+        payload = stripped
+    try:
+        data = json.loads(payload)
+    except json.JSONDecodeError as error:
+        raise RuntimeError("Dr.COM 返回内容不是有效 JSON") from error
+    if not isinstance(data, dict):
+        raise RuntimeError("Dr.COM 返回内容不是 JSON 对象")
+    return data
+
+
+def append_query(
+    url: str,
+    pairs: list[tuple[str, str]],
+) -> str:
+    separator = "&" if "?" in url else "?"
+    return url + separator + urllib.parse.urlencode(pairs)
+
+
+def request_drcom_jsonp(
+    session: Session,
+    *,
+    url: str,
+    pairs: list[tuple[str, str]],
+    callback: str,
+    referer: str,
+) -> tuple[dict[str, Any], int]:
+    response = session.request(
+        append_query(url, pairs),
+        headers={
+            "Accept": "*/*",
+            "Referer": referer,
+            "X-Requested-With": "XMLHttpRequest",
+        },
+    )
+    if not 200 <= response.status < 300:
+        raise RuntimeError(f"Dr.COM 接口返回 HTTP {response.status}")
+    text = response.body.decode("utf-8", "replace")
+    return parse_jsonp_object(
+        text,
+        expected_callback=callback,
+    ), response.status
+
+
+def drcom_message(data: dict[str, Any]) -> str:
+    for key in ("msg", "msga", "message", "errmsg", "error_msg"):
+        value = data.get(key)
+        if value not in (None, "", 0):
+            if isinstance(value, dict):
+                nested = drcom_message(value)
+                if nested:
+                    return nested
+            return str(value)
+    detail = data.get("data")
+    if isinstance(detail, dict):
+        return drcom_message(detail)
+    return ""
+
+
+def drcom_online(data: dict[str, Any]) -> bool:
+    if not isinstance(data, dict):
+        return False
+    for key in ("success", "result", "ret_code", "code"):
+        if key not in data:
+            continue
+        value = data[key]
+        if value is True:
+            return True
+        if value is False or value is None:
+            continue
+        normalized = str(value).strip().lower()
+        if normalized in {"1", "ok", "true", "success"}:
+            return True
+    text = drcom_message(data)
+    return any(
+        keyword in text
+        for keyword in ("已在线", "已经在线", "认证成功", "登录成功")
+    )
+
+
+def set_ordered_param(
+    pairs: list[tuple[str, str]],
+    key: str,
+    value: Any,
+) -> None:
+    text = str(value)
+    for index, (existing_key, _) in enumerate(pairs):
+        if existing_key == key:
+            pairs[index] = (key, text)
+            return
+    pairs.append((key, text))
+
+
+def drcom_output_ip(data: dict[str, Any], fallback: str) -> str:
+    for key in ("v46ip", "ss5", "v4ip", "olip", "ip"):
+        value = str(data.get(key) or "").strip()
+        if value:
+            return value
+    return fallback
+
+
+def drcom_output_account(
+    data: dict[str, Any],
+    fallback: str,
+) -> str:
+    for key in ("uid", "user_account", "account"):
+        value = str(data.get(key) or "").strip().strip(",")
+        if value:
+            return value
+    return fallback
+
+
+def drcom_status(
+    session: Session,
+    profile: dict[str, Any],
+) -> dict[str, Any] | None:
+    config = profile["drcom"]
+    callback = str(config.get("status_callback", "dr1002"))
+    pairs: list[tuple[str, str]] = [("callback", callback)]
+    for key, value in config.get("extra_status", {}).items():
+        set_ordered_param(pairs, str(key), value)
+    try:
+        data, _ = request_drcom_jsonp(
+            session,
+            url=str(config["status_url"]),
+            pairs=pairs,
+            callback=callback,
+            referer=str(config.get("referer") or config["status_url"]),
+        )
+    except Exception:
+        return None
+    return data
+
+
+def authenticate_drcom(
+    session: Session,
+    profile: dict[str, Any],
+    username: str,
+) -> dict[str, Any]:
+    config = profile["drcom"]
+    variant = str(config.get("variant", "")).lower()
+    login_url = str(config["login_url"])
+    referer = str(config.get("referer") or login_url)
+    account = (
+        str(config.get("account_prefix", ""))
+        + username
+        + str(config.get("account_suffix", ""))
+    )
+    source_ip = local_ip_for_url(login_url)
+    print(f"[1/3] Dr.COM 门户：{profile['portal_base']}")
+    print(f"      变体：{variant}；本机源 IP：{source_ip or '未知'}")
+    print("[2/3] 查询当前在线状态")
+    current_status = drcom_status(session, profile)
+    if current_status and drcom_online(current_status):
+        current_account = drcom_output_account(current_status, account)
+        if (
+            not current_status.get("uid")
+            or current_account.endswith(username)
+            or username in current_account
+        ):
+            message = drcom_message(current_status) or "当前已在线"
+            return {
+                "success": True,
+                "code": current_status.get("result"),
+                "message": message,
+                "user_name": current_account,
+                "online_ip": drcom_output_ip(
+                    current_status,
+                    source_ip,
+                ),
+            }
+        return {
+            "success": False,
+            "code": current_status.get("result"),
+            "message": (
+                f"当前 IP 已由其他账号在线：{current_account}；"
+                "请先在门户注销"
+            ),
+            "error": "account_mismatch",
+            "user_name": current_account,
+            "online_ip": drcom_output_ip(
+                current_status,
+                source_ip,
+            ),
+        }
+
+    print("[3/3] 提交 Dr.COM 账号密码")
+    password = read_secret(
+        "Dr.COM 密码（输入不回显）：",
+        "CONNECTU_PASSWORD",
+    )
+    if not password:
+        raise RuntimeError("密码为空")
+    password_mode = str(config.get("password_mode", "plain")).lower()
+    encoded_password = (
+        base64.b64encode(password.encode("utf-8")).decode("ascii")
+        if password_mode == "base64"
+        else password
+    )
+    callback = str(config.get("login_callback", "dr1003"))
+    pairs: list[tuple[str, str]] = [("callback", callback)]
+    if variant == "legacy":
+        pairs.extend(
+            [
+                ("DDDDD", account),
+                ("upass", encoded_password),
+                ("0MKKey", str(config.get("zero_mk_key", "123456"))),
+                ("R1", str(config.get("r1", ""))),
+                ("R2", str(config.get("r2", ""))),
+                ("R3", str(config.get("r3", ""))),
+                ("R6", str(config.get("r6", "0"))),
+                ("para", str(config.get("para", "00"))),
+                ("v6ip", str(config.get("v6ip", ""))),
+                ("terminal_type", str(config.get("terminal_type", "1"))),
+            ]
+        )
+    else:
+        pairs.extend(
+            [
+                ("login_method", str(config.get("login_method", "1"))),
+                ("user_account", account),
+                ("user_password", encoded_password),
+                ("wlan_user_ip", source_ip),
+                ("wlan_user_ipv6", str(config.get("wlan_user_ipv6", ""))),
+                ("wlan_user_mac", str(config.get("mac", "000000000000"))),
+                ("wlan_ac_ip", str(config.get("wlan_ac_ip", ""))),
+                ("wlan_ac_name", str(config.get("wlan_ac_name", ""))),
+                ("terminal_type", str(config.get("terminal_type", "1"))),
+                ("lang", str(config.get("lang", "zh-cn"))),
+                ("jsVersion", str(config.get("js_version", "4.1.3"))),
+            ]
+        )
+    for key, value in config.get("extra_login", {}).items():
+        set_ordered_param(pairs, str(key), value)
+    try:
+        login_data, http_status = request_drcom_jsonp(
+            session,
+            url=login_url,
+            pairs=pairs,
+            callback=callback,
+            referer=referer,
+        )
+    except Exception as error:
+        return {
+            "success": False,
+            "error": "request_failed",
+            "message": str(error),
+            "user_name": account,
+            "online_ip": source_ip,
+        }
+    success = drcom_online(login_data)
+    message = drcom_message(login_data)
+    verified_status = drcom_status(session, profile)
+    if verified_status and drcom_online(verified_status):
+        success = True
+    result = {
+        "success": success,
+        "code": login_data.get("result", login_data.get("code")),
+        "message": message or ("登录成功" if success else "登录失败"),
+        "error": None if success else (
+            message or f"HTTP {http_status}，门户未确认登录"
+        ),
+        "user_name": (
+            drcom_output_account(verified_status, account)
+            if verified_status
+            else account
+        ),
+        "online_ip": drcom_output_ip(
+            verified_status or {},
+            source_ip,
+        ),
+        "http_status": http_status,
+    }
+    return result
 
 
 def get_sso_redirect(
@@ -1523,6 +1870,9 @@ def print_result(
                 "message": result.get("message"),
                 "error": result.get("error"),
                 "suc_msg": result.get("suc_msg"),
+                "success": result.get("success"),
+                "user_name": result.get("user_name"),
+                "online_ip": result.get("online_ip"),
                 "redirect": (
                     redact_url(result["Redirect"])
                     if result.get("Redirect")
@@ -1533,6 +1883,8 @@ def print_result(
             indent=2,
         )
     )
+    if profile["portal_driver"] == "drcom":
+        return
     try:
         info = get_portal_info(session, profile)
         print(
@@ -1554,6 +1906,8 @@ def print_result(
 
 
 def portal_result_succeeded(result: dict[str, Any]) -> bool:
+    if "success" in result:
+        return bool(result["success"])
     if result.get("error"):
         return False
     message = str(result.get("message", "")).lower()
@@ -1659,7 +2013,7 @@ def parse_arguments(
     argv: list[str] | None = None,
 ) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="轻量校园网认证客户端（SRun + CAS）",
+        description="轻量校园网认证客户端（SRun/CAS + Dr.COM）",
         epilog=HELP_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -1803,7 +2157,16 @@ def main() -> int:
             f"驱动：{profile['portal_driver']} + "
             f"{profile['identity_driver']}"
         )
-        print(f"扫码登录：{'启用' if profile['qr'].get('enabled') else '未启用'}")
+        if profile["portal_driver"] == "srun":
+            print(
+                "扫码登录："
+                + ("启用" if profile["qr"].get("enabled") else "未启用")
+            )
+        else:
+            print(
+                "Dr.COM 变体："
+                f"{profile['drcom'].get('variant', 'unknown')}"
+            )
         connectivity = profile.get("connectivity", {})
         print(
             "公网连通性检测："
@@ -1822,6 +2185,8 @@ def main() -> int:
         return 0
 
     if args.qr:
+        if profile["portal_driver"] != "srun":
+            raise RuntimeError("当前 Dr.COM 配置不支持二维码扫码登录")
         if not profile["qr"].get("enabled", False):
             raise RuntimeError(f"{profile['name']} 未启用扫码登录")
         session = Session(insecure=args.insecure)
@@ -1856,6 +2221,15 @@ def main() -> int:
         username = input("统一身份认证账号：").strip()
     if not username:
         raise RuntimeError("账号为空")
+    if profile["portal_driver"] == "drcom":
+        result = authenticate_drcom(session, profile, username)
+        return finalize_login(
+            session,
+            profile,
+            result,
+            skip_ping=args.no_ping,
+            ping_hosts=args.ping_hosts,
+        )
     kind, value = authenticate_password(session, profile, username)
     if kind == "ticket":
         result = complete_portal(session, profile, value)

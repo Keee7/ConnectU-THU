@@ -22,8 +22,8 @@ CORE_PATH = PROJECT_DIR / "ConnectU.py"
 DEFAULT_SCHOOLS_DIR = PROJECT_DIR / "schools"
 HELP_EPILOG = """\
 工作流程：
-  1. 输入学校 ID、名称和校园网门户地址；
-  2. 自动探测 SRun SSO 接口和 CAS 地址；
+  1. 选择 SRun + CAS 或 Dr.COM；
+  2. 输入学校 ID、名称和认证地址；
   3. 使用本人账号、密码和 MFA 实际测试登录；
   4. 只有测试成功后才写入 schools/<id>.toml。
 
@@ -210,6 +210,49 @@ def build_profile(
     }
 
 
+def build_drcom_profile(
+    *,
+    school_id: str,
+    name: str,
+    portal_base: str,
+    variant: str,
+    login_url: str,
+    status_url: str,
+    account_prefix: str = "",
+) -> dict[str, Any]:
+    return {
+        "schema": 1,
+        "id": school_id,
+        "name": name,
+        "portal_driver": "drcom",
+        "identity_driver": "local",
+        "portal_base": portal_base,
+        "verified_at": date.today().isoformat(),
+        "verified": True,
+        "drcom": {
+            "variant": variant,
+            "login_url": login_url,
+            "status_url": status_url,
+            "login_callback": "dr1003",
+            "status_callback": "dr1002",
+            "account_prefix": account_prefix,
+            "account_suffix": "",
+            "password_mode": "plain",
+            "login_method": "1",
+            "terminal_type": "1",
+            "lang": "zh-cn",
+            "js_version": "4.1.3",
+            "mac": "000000000000",
+            "zero_mk_key": "123456",
+        },
+        "connectivity": {
+            "enabled": DEFAULT_CONNECTIVITY["enabled"],
+            "hosts": list(DEFAULT_CONNECTIVITY["hosts"]),
+            "timeout_seconds": DEFAULT_CONNECTIVITY["timeout_seconds"],
+        },
+    }
+
+
 def ask_advanced_overrides(profile: dict[str, Any]) -> None:
     print("\n高级配置：直接回车保留默认值。")
     for key in (
@@ -365,6 +408,30 @@ def test_qr_login(
     assert_online(core, session, profile, None)
 
 
+def test_drcom_login(
+    core: Any,
+    *,
+    session: Any,
+    profile: dict[str, Any],
+) -> None:
+    username = prompt("Dr.COM 测试账号")
+    result = core.authenticate_drcom(
+        session,
+        profile,
+        username,
+    )
+    if not result.get("success"):
+        raise RuntimeError(
+            "Dr.COM 登录失败："
+            f"{result.get('message') or result.get('error') or '未知错误'}"
+        )
+    print(
+        "Dr.COM 测试成功："
+        f"{result.get('user_name') or username}，"
+        f"IP {result.get('online_ip') or '未知'}"
+    )
+
+
 def toml_value(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
@@ -382,15 +449,50 @@ def render_school_toml(
         "schema = 1",
         f"id = {toml_value(profile['id'])}",
         f"name = {toml_value(profile['name'])}",
-        'portal_driver = "srun"',
-        'identity_driver = "cas"',
+        f"portal_driver = {toml_value(profile['portal_driver'])}",
+        f"identity_driver = {toml_value(profile['identity_driver'])}",
         f"portal_base = {toml_value(profile['portal_base'])}",
-        f"cas_base = {toml_value(profile['cas_base'])}",
         f"verified_at = {toml_value(profile['verified_at'])}",
         "verified = true",
     ]
+    if profile["portal_driver"] == "srun":
+        lines.insert(
+            5,
+            f"cas_base = {toml_value(profile['cas_base'])}",
+        )
     if maintainer:
         lines.append(f"maintainer = {toml_value(maintainer)}")
+
+    if profile["portal_driver"] == "drcom":
+        lines.extend(["", "[drcom]"])
+        for key, value in profile["drcom"].items():
+            if isinstance(value, dict):
+                continue
+            lines.append(f"{key} = {toml_value(value)}")
+        extra_login = profile["drcom"].get("extra_login")
+        if isinstance(extra_login, dict) and extra_login:
+            lines.extend(["", "[drcom.extra_login]"])
+            for key, value in extra_login.items():
+                lines.append(f"{toml_value(key)} = {toml_value(value)}")
+        lines.extend(
+            [
+                "",
+                "[connectivity]",
+                "enabled = "
+                + toml_value(profile["connectivity"]["enabled"]),
+                "hosts = ["
+                + ", ".join(
+                    toml_value(value)
+                    for value in profile["connectivity"]["hosts"]
+                )
+                + "]",
+                "timeout_seconds = "
+                + toml_value(
+                    profile["connectivity"]["timeout_seconds"]
+                ),
+            ]
+        )
+        return "\n".join(lines) + "\n"
 
     lines.extend(["", "[portal]"])
     for key in ("ac_id", "theme", "sso_api", "sso_page", "info_api"):
@@ -474,7 +576,7 @@ def parse_arguments() -> argparse.Namespace:
     if raw == ["help"]:
         raw = ["--help"]
     parser = argparse.ArgumentParser(
-        description="交互式测试并添加新的 SRun + CAS 学校配置",
+        description="交互式测试并添加 SRun/CAS 或 Dr.COM 学校配置",
         epilog=HELP_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -519,9 +621,81 @@ def main() -> int:
         raise RuntimeError("用户取消覆盖")
 
     name = prompt("学校显示名称")
+    print("\n请选择门户类型：")
+    print("  [1] SRun + CAS")
+    print("  [2] Dr.COM ePortal")
+    print("  [3] Dr.COM 旧式接口")
+    while True:
+        driver_choice = input("请选择 [1-3]（回车选择 1）：").strip() or "1"
+        if driver_choice in {"1", "2", "3"}:
+            break
+        print("请输入 1、2 或 3。")
+
     portal_base = normalize_portal_base(
         prompt("校园网门户地址（例如 https://net.example.edu.cn）")
     )
+
+    if driver_choice in {"2", "3"}:
+        variant = "eportal" if driver_choice == "2" else "legacy"
+        default_login_path = (
+            "/eportal/portal/login"
+            if variant == "eportal"
+            else "/drcom/login"
+        )
+        login_url = prompt(
+            "Dr.COM 登录接口 URL",
+            default=portal_base + default_login_path,
+        )
+        status_url = prompt(
+            "Dr.COM 在线状态接口 URL",
+            default=portal_base + "/drcom/chkstatus",
+        )
+        account_prefix = prompt(
+            "Dr.COM 账号前缀（可留空）",
+            required=False,
+        )
+        profile = build_drcom_profile(
+            school_id=school_id,
+            name=name,
+            portal_base=portal_base,
+            variant=variant,
+            login_url=login_url,
+            status_url=status_url,
+            account_prefix=account_prefix,
+        )
+        core.validate_school_profile(
+            profile,
+            f"{output_path}（待保存）",
+            expected_id=school_id,
+        )
+        print(
+            "\n即将进行真实 Dr.COM 认证测试。账号和密码仅保存在"
+            "当前进程内存中，不会写入配置文件。"
+        )
+        confirmation = input("输入 YES 继续：").strip()
+        if confirmation != "YES":
+            raise RuntimeError("用户未确认测试")
+        session = core.Session(insecure=args.insecure)
+        test_drcom_login(
+            core,
+            session=session,
+            profile=profile,
+        )
+        maintainer = prompt(
+            "维护者/GitHub 标识（可选）",
+            required=False,
+        )
+        profile["verified_at"] = date.today().isoformat()
+        profile["verified"] = True
+        write_profile(
+            output_path,
+            profile,
+            maintainer=maintainer,
+        )
+        core.load_school_profile(school_id, schools_dir)
+        print(f"\n配置已写入并校验：{output_path}")
+        return 0
+
     ac_id = prompt("SRun ac_id", default="1")
     theme = prompt("SRun theme", default="basic4")
 
