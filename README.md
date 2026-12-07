@@ -86,6 +86,9 @@ python3 add_school.py
 向导支持 SRun + CAS 和 Dr.COM `legacy`/`eportal`/`v1`，要求使用本人账号实际测试，测试成功后才写入
 `schools/<id>.toml`。密码和 MFA 只保存在当前进程内存中。
 
+向导默认会尝试探测所有已支持的门户类型，并列出命中的候选；
+也可以在向导中手动选择门户。
+
 手动编写配置的完整 TOML 模板、字段说明和可交给其他 Agent 使用的提示词见：
 
 ```text
