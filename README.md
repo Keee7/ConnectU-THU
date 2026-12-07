@@ -4,11 +4,11 @@
 
 ## 当前支持高校 / Supported Universities
 
-| 高校 / University | 配置文件 / Config | 门户 / Portal | 登录能力 / Sign-in |
-|---|---|---|---|
-| 哈尔滨工业大学（深圳）<br>Harbin Institute of Technology, Shenzhen | `schools/HITSZ.toml` | SRun + CAS | 账号密码、多因子认证、学校 APP 扫码<br>Password, MFA, APP QR login |
-| 重庆大学<br>Chongqing University | `schools/CQU.toml` | Dr.COM ePortal | 本地账号密码<br>Local account and password |
-| 南京大学<br>Nanjing University | `schools/NJU.toml` | Dr.COM v1 JSON | 本地账号密码<br>Local account and password |
+| 高校 / University | 配置文件 / Config | 门户 / Portal | 登录能力 / Sign-in | 贡献者 |
+|---|---|---|---|---|
+| 哈尔滨工业大学（深圳）<br>Harbin Institute of Technology, Shenzhen | `schools/HITSZ.toml` | SRun + CAS | 账号密码、多因子认证、学校 APP 扫码<br>Password, MFA, APP QR login | @Tang-haohan |
+| 重庆大学<br>Chongqing University | `schools/CQU.toml` | Dr.COM ePortal | 本地账号密码<br>Local account and password | @za-embedded |
+| 南京大学<br>Nanjing University | `schools/NJU.toml` | Dr.COM v1 JSON | 本地账号密码<br>Local account and password | cin.get(ch) |
 
 高校列表以 `schools/` 中现有配置为准，更多学校持续加入中。
 
