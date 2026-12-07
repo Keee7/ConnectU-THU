@@ -1,0 +1,1721 @@
+#!/usr/bin/env python3
+"""Lightweight campus network authentication client."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import getpass
+import http.cookiejar
+import json
+import os
+import random
+import re
+import shutil
+import ssl
+import struct
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from dataclasses import dataclass
+from email.message import Message
+from pathlib import Path
+from typing import Any
+
+
+REDIRECT_CODES = {301, 302, 303, 307, 308}
+AES_ALPHABET = "ABCDEFGHJKMNPQRSTWXYZabcdefhijkmnprstwxyz2345678"
+QR_STANDARD_SIZES = set(range(21, 178, 4))
+QR_FG_WHITE = "\x1b[38;2;255;255;255m"
+QR_FG_BLACK = "\x1b[38;2;0;0;0m"
+QR_BG_WHITE = "\x1b[48;2;255;255;255m"
+QR_BG_BLACK = "\x1b[48;2;0;0;0m"
+ANSI_RESET = "\x1b[0m"
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/142.0.0.0 Safari/537.36"
+)
+PROJECT_DIR = Path(__file__).resolve().parent
+DEFAULT_SCHOOLS_DIR = PROJECT_DIR / "schools"
+HELP_EPILOG = """\
+参数速查表：
+  参数                         说明
+  ---------------------------  ---------------------------------------------
+  help, -h, --help             显示完整参数说明和示例
+  --list-schools               列出所有学校配置，不执行登录
+  --check-config               只校验配置，不执行登录
+  --school <id>                指定学校配置文件，例如 hitsz
+  --schools-dir <path>         指定学校配置目录
+  --qr                         使用学校 APP 扫码登录
+  --qr-style <mode>            auto/dark/light/ansi/image
+  --qr-image <path>            指定二维码 PNG 保存位置
+  --qr-open                    主动打开二维码 PNG
+  --qr-timeout <seconds>       单个二维码的等待时间
+  --trust-device               二次认证时提交“信任此设备”
+  --resend                     重新发送二次认证验证码
+  --insecure                   跳过 HTTPS 证书校验（仅受控环境）
+  [username]                   可选账号参数；省略时交互输入
+
+常用示例：
+  campus-auth.py                              无参数：选择学校后登录
+  campus-auth.py help                         显示帮助
+  campus-auth.py --school hitsz               指定学校并使用账号密码
+  campus-auth.py --school hitsz --qr          指定学校并使用扫码登录
+  campus-auth.py --qr --qr-style image        只生成二维码 PNG，不绘制方块
+  campus-auth.py --list-schools               列出可用学校
+  campus-auth.py --check-config               校验配置后退出
+"""
+
+
+def list_school_profiles(
+    schools_dir: Path = DEFAULT_SCHOOLS_DIR,
+) -> list[tuple[str, str, Path]]:
+    schools: list[tuple[str, str, Path]] = []
+    for path in sorted(schools_dir.glob("*.toml")):
+        try:
+            with path.open("rb") as file:
+                data = tomllib.load(file)
+            schools.append(
+                (
+                    str(data.get("id", path.stem)),
+                    str(data.get("name", path.stem)),
+                    path,
+                )
+            )
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+    return schools
+
+
+def print_school_list(
+    profiles: list[tuple[str, str, Path]],
+    *,
+    show_path: bool = False,
+) -> None:
+    for index, (school_id, name, path) in enumerate(profiles, start=1):
+        suffix = f"\t{path}" if show_path else ""
+        print(f"  [{index}] {school_id:<16} {name}{suffix}")
+
+
+def prompt_school_choice(
+    profiles: list[tuple[str, str, Path]],
+) -> str:
+    if not profiles:
+        raise RuntimeError("没有可用的学校配置")
+    if not sys.stdin.isatty():
+        raise RuntimeError(
+            "交互选择学校需要终端，请通过 --school 指定学校"
+        )
+    print("\n可用学校：")
+    print_school_list(profiles)
+    while True:
+        raw = input(
+            f"请选择学校 [1-{len(profiles)}]（回车选择 1）："
+        ).strip()
+        if not raw:
+            return profiles[0][0]
+        try:
+            index = int(raw)
+        except ValueError:
+            print("请输入数字编号。")
+            continue
+        if 1 <= index <= len(profiles):
+            return profiles[index - 1][0]
+        print(f"编号必须在 1 到 {len(profiles)} 之间。")
+
+
+def school_config_path(
+    school_id: str,
+    schools_dir: Path = DEFAULT_SCHOOLS_DIR,
+) -> Path:
+    path = schools_dir / f"{school_id}.toml"
+    if not path.is_file():
+        available = ", ".join(item[0] for item in list_school_profiles(schools_dir))
+        suffix = f"；可用配置：{available}" if available else ""
+        raise RuntimeError(f"找不到学校配置 {path}{suffix}")
+    return path
+
+
+def validate_school_profile(
+    profile: dict[str, Any],
+    source: Path | str,
+    *,
+    expected_id: str | None = None,
+) -> dict[str, Any]:
+    label = str(source)
+    if profile.get("schema") != 1:
+        raise RuntimeError(f"{label} 使用了不支持的配置版本")
+    if expected_id and profile.get("id") != expected_id:
+        raise RuntimeError(f"{label} 的 id 必须与文件名一致")
+    required = {
+        "portal_driver": "portal_driver",
+        "identity_driver": "identity_driver",
+        "portal_base": "portal_base",
+        "cas_base": "cas_base",
+    }
+    for key, display_name in required.items():
+        if not profile.get(key):
+            raise RuntimeError(f"{label} 缺少 {display_name}")
+    if profile["portal_driver"] != "srun":
+        raise RuntimeError(
+            f"暂不支持 portal_driver={profile['portal_driver']}"
+        )
+    if profile["identity_driver"] != "cas":
+        raise RuntimeError(
+            f"暂不支持 identity_driver={profile['identity_driver']}"
+        )
+    for section in ("portal", "identity", "password", "qr", "mfa"):
+        if not isinstance(profile.get(section), dict):
+            raise RuntimeError(f"{label} 缺少 [{section}] 配置")
+
+    required_values = {
+        "portal.ac_id": profile["portal"].get("ac_id"),
+        "portal.theme": profile["portal"].get("theme"),
+        "portal.sso_api": profile["portal"].get("sso_api"),
+        "portal.sso_page": profile["portal"].get("sso_page"),
+        "portal.info_api": profile["portal"].get("info_api"),
+        "identity.login_path": profile["identity"].get("login_path"),
+        "identity.cas_captcha_path": profile["identity"].get(
+            "cas_captcha_path"
+        ),
+        "identity.reauth_submit_path": profile["identity"].get(
+            "reauth_submit_path"
+        ),
+        "identity.mfa_code_path": profile["identity"].get(
+            "mfa_code_path"
+        ),
+        "password.cipher": profile["password"].get("cipher"),
+        "password.salt_field": profile["password"].get("salt_field"),
+        "password.execution_field": profile["password"].get(
+            "execution_field"
+        ),
+        "password.login_ticket_field": profile["password"].get(
+            "login_ticket_field"
+        ),
+        "mfa.otp_type": profile["mfa"].get("otp_type"),
+        "mfa.dynamic_types": profile["mfa"].get("dynamic_types"),
+        "mfa.names": profile["mfa"].get("names"),
+        "mfa.code_types": profile["mfa"].get("code_types"),
+    }
+    missing = [name for name, value in required_values.items() if not value]
+    if missing:
+        raise RuntimeError(f"{label} 缺少配置项：{', '.join(missing)}")
+    if profile["qr"].get("enabled", False):
+        qr_values = {
+            "identity.qr_token_path": profile["identity"].get(
+                "qr_token_path"
+            ),
+            "identity.qr_image_path": profile["identity"].get(
+                "qr_image_path"
+            ),
+            "identity.qr_status_path": profile["identity"].get(
+                "qr_status_path"
+            ),
+            "qr.output_name": profile["qr"].get("output_name"),
+            "qr.app_name": profile["qr"].get("app_name"),
+        }
+        missing_qr = [
+            name for name, value in qr_values.items() if not value
+        ]
+        if missing_qr:
+            raise RuntimeError(
+                f"{label} 缺少扫码配置项：{', '.join(missing_qr)}"
+            )
+    if profile["password"]["cipher"] != "aes-cbc-prefix64":
+        raise RuntimeError(
+            f"{label} 使用了不支持的密码加密方式："
+            f"{profile['password']['cipher']}"
+        )
+    profile["_path"] = label
+    return profile
+
+
+def load_school_profile(
+    school_id: str | None,
+    schools_dir: Path = DEFAULT_SCHOOLS_DIR,
+) -> dict[str, Any]:
+    selected = (
+        school_id
+        or os.environ.get("CAMPUS_AUTH_SCHOOL", "")
+        or ""
+    ).strip()
+    if not selected:
+        profiles = list_school_profiles(schools_dir)
+        if len(profiles) == 1:
+            selected = profiles[0][0]
+        elif profiles:
+            raise RuntimeError(
+                "存在多个学校配置，请使用 --school 指定："
+                + ", ".join(item[0] for item in profiles)
+            )
+        else:
+            raise RuntimeError(f"{schools_dir} 中没有学校配置")
+
+    path = school_config_path(selected, schools_dir)
+    with path.open("rb") as file:
+        profile = tomllib.load(file)
+    return validate_school_profile(
+        profile,
+        path,
+        expected_id=selected,
+    )
+
+
+def mfa_name(profile: dict[str, Any], account_type: str) -> str:
+    return str(
+        profile["mfa"].get("names", {}).get(
+            account_type,
+            "二次认证验证码",
+        )
+    )
+
+
+def mfa_code_field(
+    profile: dict[str, Any],
+    account_type: str,
+) -> str | None:
+    value = profile["mfa"].get("code_types", {}).get(account_type)
+    return str(value) if value else None
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def _return_response(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Message,
+    ) -> Any:
+        return fp
+
+    http_error_301 = _return_response
+    http_error_302 = _return_response
+    http_error_303 = _return_response
+    http_error_307 = _return_response
+    http_error_308 = _return_response
+
+
+@dataclass
+class Response:
+    status: int
+    url: str
+    headers: Message
+    body: bytes
+
+
+class Session:
+    def __init__(
+        self,
+        *,
+        insecure: bool = False,
+    ) -> None:
+        self.jar = http.cookiejar.CookieJar()
+        context = (
+            ssl._create_unverified_context()
+            if insecure
+            else ssl.create_default_context()
+        )
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.jar),
+            urllib.request.HTTPSHandler(context=context),
+            NoRedirect(),
+        )
+
+    def request(
+        self,
+        url: str | urllib.parse.ParseResult,
+        *,
+        method: str = "GET",
+        data: dict[str, Any] | str | bytes | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: int = 30,
+    ) -> Response:
+        if isinstance(data, dict):
+            body = urllib.parse.urlencode(data).encode("utf-8")
+        elif isinstance(data, str):
+            body = data.encode("utf-8")
+        else:
+            body = data
+        merged_headers = {"User-Agent": USER_AGENT}
+        if headers:
+            merged_headers.update(headers)
+        request = urllib.request.Request(
+            url,
+            data=body,
+            headers=merged_headers,
+            method=method,
+        )
+        try:
+            raw = self.opener.open(request, timeout=timeout)
+        except urllib.error.HTTPError as error:
+            raw = error
+        with raw:
+            return Response(
+                status=raw.status,
+                url=raw.geturl(),
+                headers=raw.headers,
+                body=raw.read(),
+            )
+
+    def follow(
+        self,
+        url: str | urllib.parse.ParseResult,
+        *,
+        method: str = "GET",
+        data: dict[str, Any] | str | bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[Response, list[tuple[int, str]]]:
+        current_url = str(url)
+        current_method = method
+        current_data = data
+        chain: list[tuple[int, str]] = []
+        for _ in range(12):
+            response = self.request(
+                current_url,
+                method=current_method,
+                data=current_data,
+                headers=headers,
+            )
+            chain.append((response.status, current_url))
+            if response.status not in REDIRECT_CODES:
+                return response, chain
+            location = response.headers.get("Location")
+            if not location:
+                raise RuntimeError(
+                    f"HTTP {response.status} 缺少 Location 响应头"
+                )
+            current_url = urllib.parse.urljoin(current_url, location)
+            if response.status == 303 or (
+                response.status in {301, 302}
+                and current_method.upper() == "POST"
+            ):
+                current_method = "GET"
+                current_data = None
+        raise RuntimeError("认证重定向次数过多")
+
+def redact_url(value: str) -> str:
+    parsed = urllib.parse.urlsplit(value)
+    query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    redacted = urllib.parse.urlencode(
+        [(key, "<已隐藏>") for key, _ in query]
+    )
+    return urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, parsed.path, redacted, parsed.fragment)
+    )
+
+
+def random_string(length: int) -> str:
+    generator = random.SystemRandom()
+    return "".join(generator.choice(AES_ALPHABET) for _ in range(length))
+
+
+def encrypt_with_cryptography(plaintext: bytes, key: bytes, iv: bytes) -> str:
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    padding = 16 - len(plaintext) % 16
+    padded = plaintext + bytes([padding]) * padding
+    encryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    ciphertext = encryptor.update(padded) + encryptor.finalize()
+    return base64.b64encode(ciphertext).decode("ascii")
+
+
+def encrypt_with_openssl(plaintext: bytes, key: bytes, iv: bytes) -> str:
+    configured = os.environ.get("OPENSSL_BIN", "openssl")
+    executable = shutil.which(configured)
+    if not executable:
+        raise RuntimeError("找不到 openssl 命令")
+    result = subprocess.run(
+        [
+            executable,
+            "enc",
+            "-aes-128-cbc",
+            "-K",
+            key.hex(),
+            "-iv",
+            iv.hex(),
+            "-nosalt",
+            "-base64",
+            "-A",
+        ],
+        input=plaintext,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if result.returncode != 0:
+        message = result.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"OpenSSL 加密失败：{message}")
+    return result.stdout.decode("ascii").strip()
+
+
+def encrypt_password(password: str, salt: str) -> str:
+    key = salt.encode("utf-8")
+    if len(key) != 16:
+        raise RuntimeError("统一认证页返回了非预期的密码加密盐值")
+    iv = random_string(16).encode("utf-8")
+    plaintext = (random_string(64) + password).encode("utf-8")
+    try:
+        return encrypt_with_cryptography(plaintext, key, iv)
+    except ImportError:
+        return encrypt_with_openssl(plaintext, key, iv)
+
+
+def decode_html(value: str) -> str:
+    return (
+        value.replace("&quot;", '"')
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+    )
+
+
+def read_hidden_input(page: str, field_id: str) -> str:
+    match = re.search(
+        rf'<input\b[^>]*\bid="{re.escape(field_id)}"[^>]*>',
+        page,
+        re.IGNORECASE,
+    )
+    if not match:
+        raise RuntimeError(f"登录页缺少字段 {field_id}")
+    value = re.search(r'\bvalue="([^"]*)"', match.group(0), re.IGNORECASE)
+    return decode_html(value.group(1) if value else "")
+
+
+def read_json_from_script(page: str, variable_name: str) -> dict[str, Any]:
+    marker = page.find(f"var {variable_name} =")
+    if marker < 0:
+        raise RuntimeError(f"二次认证页缺少 {variable_name}")
+    start = page.find("{", marker)
+    if start < 0:
+        raise RuntimeError(f"无法定位 {variable_name}")
+    depth = 0
+    quoted = False
+    escaped = False
+    for index in range(start, len(page)):
+        character = page[index]
+        if quoted:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                quoted = False
+            continue
+        if character == '"':
+            quoted = True
+        elif character == "{":
+            depth += 1
+        elif character == "}":
+            depth -= 1
+            if depth == 0:
+                return json.loads(page[start : index + 1])
+    raise RuntimeError(f"{variable_name} 的 JSON 结构不完整")
+
+
+def visible_text(body: bytes) -> str:
+    text = body.decode("utf-8-sig", "replace")
+    text = re.sub(r"<script\b[^>]*>.*?</script>", " ", text, flags=re.I | re.S)
+    text = re.sub(r"<style\b[^>]*>.*?</style>", " ", text, flags=re.I | re.S)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = text.replace("&nbsp;", " ")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _paeth(left: int, above: int, upper_left: int) -> int:
+    estimate = left + above - upper_left
+    left_distance = abs(estimate - left)
+    above_distance = abs(estimate - above)
+    upper_left_distance = abs(estimate - upper_left)
+    if left_distance <= above_distance and left_distance <= upper_left_distance:
+        return left
+    if above_distance <= upper_left_distance:
+        return above
+    return upper_left
+
+
+def decode_png_luma(data: bytes) -> tuple[int, int, list[int]]:
+    """Decode common non-interlaced PNG formats into 8-bit luminance."""
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise RuntimeError("二维码接口没有返回 PNG 图片")
+    position = 8
+    width = height = bit_depth = color_type = interlace = 0
+    idat_parts: list[bytes] = []
+    palette: list[tuple[int, int, int]] = []
+    while position + 12 <= len(data):
+        length = struct.unpack(">I", data[position : position + 4])[0]
+        chunk_type = data[position + 4 : position + 8]
+        chunk = data[position + 8 : position + 8 + length]
+        position += length + 12
+        if chunk_type == b"IHDR":
+            (
+                width,
+                height,
+                bit_depth,
+                color_type,
+                compression,
+                filtering,
+                interlace,
+            ) = struct.unpack(">IIBBBBB", chunk)
+            if compression != 0 or filtering != 0 or interlace != 0:
+                raise RuntimeError("二维码 PNG 使用了不支持的编码方式")
+        elif chunk_type == b"PLTE":
+            palette = [
+                tuple(chunk[index : index + 3])
+                for index in range(0, len(chunk), 3)
+            ]
+        elif chunk_type == b"IDAT":
+            idat_parts.append(chunk)
+        elif chunk_type == b"IEND":
+            break
+    if not width or not height or not idat_parts:
+        raise RuntimeError("二维码 PNG 数据不完整")
+
+    channels_by_type = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    channels = channels_by_type.get(color_type)
+    if channels is None or bit_depth not in {1, 2, 4, 8, 16}:
+        raise RuntimeError("二维码 PNG 色彩格式不受支持")
+    row_bytes = (width * channels * bit_depth + 7) // 8
+    bytes_per_pixel = max(1, (channels * bit_depth + 7) // 8)
+    inflated = zlib.decompress(b"".join(idat_parts))
+    expected_size = height * (row_bytes + 1)
+    if len(inflated) < expected_size:
+        raise RuntimeError("二维码 PNG 像素数据长度不正确")
+
+    previous = bytearray(row_bytes)
+    rows: list[bytearray] = []
+    offset = 0
+    for _ in range(height):
+        filter_type = inflated[offset]
+        offset += 1
+        raw_row = inflated[offset : offset + row_bytes]
+        offset += row_bytes
+        row = bytearray(row_bytes)
+        for index, value in enumerate(raw_row):
+            left = row[index - bytes_per_pixel] if index >= bytes_per_pixel else 0
+            above = previous[index]
+            upper_left = (
+                previous[index - bytes_per_pixel]
+                if index >= bytes_per_pixel
+                else 0
+            )
+            if filter_type == 0:
+                predictor = 0
+            elif filter_type == 1:
+                predictor = left
+            elif filter_type == 2:
+                predictor = above
+            elif filter_type == 3:
+                predictor = (left + above) // 2
+            elif filter_type == 4:
+                predictor = _paeth(left, above, upper_left)
+            else:
+                raise RuntimeError(f"二维码 PNG 使用了未知过滤器 {filter_type}")
+            row[index] = (value + predictor) & 0xFF
+        rows.append(row)
+        previous = row
+
+    def row_samples(row: bytearray) -> list[int]:
+        sample_count = width * channels
+        if bit_depth == 8:
+            return list(row[:sample_count])
+        if bit_depth == 16:
+            return [
+                row[index]
+                for index in range(0, sample_count * 2, 2)
+            ]
+        samples: list[int] = []
+        mask = (1 << bit_depth) - 1
+        for index in range(sample_count):
+            bit_offset = index * bit_depth
+            byte_index = bit_offset // 8
+            shift = 8 - bit_depth - (bit_offset % 8)
+            samples.append((row[byte_index] >> shift) & mask)
+        return samples
+
+    luminance: list[int] = []
+    for row in rows:
+        samples = row_samples(row)
+        for pixel_index in range(width):
+            values = samples[
+                pixel_index * channels : (pixel_index + 1) * channels
+            ]
+            if color_type == 0:
+                luminance.append(round(values[0] * 255 / ((1 << bit_depth) - 1)))
+            elif color_type == 2:
+                luminance.append(
+                    round(0.299 * values[0] + 0.587 * values[1] + 0.114 * values[2])
+                )
+            elif color_type == 3:
+                if values[0] >= len(palette):
+                    raise RuntimeError("二维码 PNG 调色板索引越界")
+                red, green, blue = palette[values[0]]
+                luminance.append(round(0.299 * red + 0.587 * green + 0.114 * blue))
+            elif color_type == 4:
+                luminance.append(values[0])
+            else:
+                luminance.append(
+                    round(0.299 * values[0] + 0.587 * values[1] + 0.114 * values[2])
+                )
+    return width, height, luminance
+
+
+def _finder_score(matrix: list[list[bool]]) -> float:
+    patterns = [
+        (0, 0),
+        (0, len(matrix) - 7),
+        (len(matrix) - 7, 0),
+    ]
+    expected = [
+        "1111111",
+        "1000001",
+        "1011101",
+        "1011101",
+        "1011101",
+        "1000001",
+        "1111111",
+    ]
+    correct = 0
+    for start_y, start_x in patterns:
+        for row in range(7):
+            for column in range(7):
+                actual = matrix[start_y + row][start_x + column]
+                if actual == (expected[row][column] == "1"):
+                    correct += 1
+    return correct / 147
+
+
+def png_to_qr_matrix(data: bytes) -> list[list[bool]]:
+    width, height, pixels = decode_png_luma(data)
+    dark_points = [
+        (index % width, index // width)
+        for index, value in enumerate(pixels)
+        if value < 128
+    ]
+    if not dark_points:
+        raise RuntimeError("二维码图片中没有找到黑色模块")
+    min_x = min(point[0] for point in dark_points)
+    max_x = max(point[0] for point in dark_points)
+    min_y = min(point[1] for point in dark_points)
+    max_y = max(point[1] for point in dark_points)
+    span_x = max_x - min_x + 1
+    span_y = max_y - min_y + 1
+    if span_x != span_y:
+        raise RuntimeError("二维码图片不是正方形")
+
+    candidates: list[tuple[float, int, int]] = []
+    for scale in range(1, min(32, span_x) + 1):
+        if span_x % scale:
+            continue
+        dimension = span_x // scale
+        if dimension not in QR_STANDARD_SIZES:
+            continue
+        matrix = [
+            [
+                pixels[
+                    (min_y + row * scale + scale // 2) * width
+                    + min_x
+                    + column * scale
+                    + scale // 2
+                ]
+                < 128
+                for column in range(dimension)
+            ]
+            for row in range(dimension)
+        ]
+        candidates.append((_finder_score(matrix), scale, dimension))
+    if not candidates:
+        raise RuntimeError("无法识别二维码的模块尺寸")
+    score, scale, dimension = max(candidates)
+    if score < 0.85:
+        raise RuntimeError("二维码定位图案校验失败")
+    return [
+        [
+            pixels[
+                (min_y + row * scale + scale // 2) * width
+                + min_x
+                + column * scale
+                + scale // 2
+            ]
+            < 128
+            for column in range(dimension)
+        ]
+        for row in range(dimension)
+    ]
+
+
+def render_qr_terminal(
+    matrix: list[list[bool]],
+    quiet_zone: int = 4,
+    style: str = "dark",
+) -> str:
+    dimension = len(matrix)
+    padded_size = dimension + quiet_zone * 2
+
+    def dark_at(row: int, column: int) -> bool:
+        if (
+            row < quiet_zone
+            or column < quiet_zone
+            or row >= quiet_zone + dimension
+            or column >= quiet_zone + dimension
+        ):
+            return False
+        return matrix[row - quiet_zone][column - quiet_zone]
+
+    lines: list[str] = []
+    for top_row in range(0, padded_size, 2):
+        line: list[str] = [ANSI_RESET] if style == "ansi" else []
+        for column in range(padded_size):
+            upper_dark = dark_at(top_row, column)
+            lower_dark = (
+                dark_at(top_row + 1, column)
+                if top_row + 1 < padded_size
+                else False
+            )
+            if style == "ansi":
+                line.append(QR_FG_BLACK if upper_dark else QR_FG_WHITE)
+                line.append(QR_BG_BLACK if lower_dark else QR_BG_WHITE)
+                line.append("▀")
+            elif style == "dark":
+                if not upper_dark and not lower_dark:
+                    line.append("█")
+                elif not upper_dark and lower_dark:
+                    line.append("▀")
+                elif upper_dark and not lower_dark:
+                    line.append("▄")
+                else:
+                    line.append(" ")
+            elif style == "light":
+                if upper_dark and lower_dark:
+                    line.append("█")
+                elif upper_dark and not lower_dark:
+                    line.append("▀")
+                elif not upper_dark and lower_dark:
+                    line.append("▄")
+                else:
+                    line.append(" ")
+            else:
+                raise RuntimeError(f"未知二维码显示样式：{style}")
+        if style == "ansi":
+            line.append(ANSI_RESET)
+        lines.append("".join(line))
+    return "\n".join(lines)
+
+
+def enable_windows_virtual_terminal() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        enable_virtual_terminal_processing = 0x0004
+        return bool(
+            kernel32.SetConsoleMode(
+                handle,
+                mode.value | enable_virtual_terminal_processing,
+            )
+        )
+    except (AttributeError, OSError):
+        return False
+
+
+def open_image_file(path: Path) -> bool:
+    try:
+        if os.name == "nt":
+            os.startfile(path)  # type: ignore[attr-defined]
+            return True
+        opener = shutil.which("xdg-open") or shutil.which("open")
+        if not opener:
+            return False
+        subprocess.Popen(
+            [opener, str(path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    except (OSError, AttributeError):
+        return False
+
+
+def read_secret(prompt: str, environment_name: str) -> str:
+    from_environment = os.environ.get(environment_name)
+    if from_environment is not None:
+        return from_environment
+    if not sys.stdin.isatty():
+        raise RuntimeError(
+            f"需要交互终端，或在当前进程设置环境变量 {environment_name}"
+        )
+    return getpass.getpass(prompt)
+
+
+def get_sso_redirect(
+    session: Session,
+    profile: dict[str, Any],
+) -> str:
+    portal = profile["portal"]
+    query = urllib.parse.urlencode(
+        {
+            "ac_id": portal["ac_id"],
+            "theme": portal["theme"],
+        }
+    )
+    page_url = (
+        f"{profile['portal_base']}{portal['sso_page']}?{query}"
+    )
+    url = f"{profile['portal_base']}{portal['sso_api']}?{query}"
+    response = session.request(
+        url,
+        headers={"Accept": "application/json", "Referer": page_url},
+    )
+    data = json.loads(response.body.decode("utf-8"))
+    if not data.get("Redirect"):
+        raise RuntimeError(
+            "校园门户未返回统一认证地址："
+            f"{data.get('message', '未知错误')}"
+        )
+    return data["Redirect"]
+
+
+def get_qr_login_page(
+    session: Session,
+    profile: dict[str, Any],
+) -> tuple[str, str, str]:
+    sso_url = get_sso_redirect(session, profile)
+    response = session.request(
+        sso_url,
+        headers={"Accept-Language": "zh-CN,zh;q=0.9"},
+    )
+    if response.status != 200:
+        raise RuntimeError(f"统一认证页返回 HTTP {response.status}")
+    page = response.body.decode("utf-8-sig", "replace")
+    execution = read_hidden_input(
+        page,
+        profile["password"]["execution_field"],
+    )
+    try:
+        lt = read_hidden_input(
+            page,
+            profile["password"]["login_ticket_field"],
+        )
+    except RuntimeError:
+        lt = ""
+    return sso_url, lt, execution
+
+
+def create_initial_qr(
+    session: Session,
+    profile: dict[str, Any],
+    sso_url: str,
+) -> tuple[str, bytes]:
+    token_url = (
+        f"{profile['cas_base']}{profile['identity']['qr_token_path']}?"
+        + urllib.parse.urlencode({"ts": int(time.time() * 1000)})
+    )
+    token_response = session.request(
+        token_url,
+        headers={
+            "Accept": "text/plain, */*; q=0.01",
+            "Referer": sso_url,
+            "X-Requested-With": "XMLHttpRequest",
+        },
+    )
+    uuid = token_response.body.decode("utf-8", "replace").strip()
+    if token_response.status != 200 or not uuid:
+        raise RuntimeError("统一认证未返回二维码令牌")
+    code_url = (
+        f"{profile['cas_base']}{profile['identity']['qr_image_path']}?"
+        + urllib.parse.urlencode({"uuid": uuid})
+    )
+    code_response = session.request(
+        code_url,
+        headers={"Accept": "image/png,*/*", "Referer": sso_url},
+    )
+    if code_response.status != 200 or not code_response.body:
+        raise RuntimeError("统一认证未返回二维码图片")
+    return uuid, code_response.body
+
+
+def wait_for_initial_qr(
+    session: Session,
+    profile: dict[str, Any],
+    sso_url: str,
+    uuid: str,
+    timeout_seconds: int,
+) -> str:
+    deadline = time.monotonic() + timeout_seconds
+    announced_scan = False
+    last_status = ""
+    while time.monotonic() < deadline:
+        status_url = (
+            f"{profile['cas_base']}{profile['identity']['qr_status_path']}?"
+            + urllib.parse.urlencode(
+                {
+                    "ts": int(time.time() * 1000),
+                    "uuid": uuid,
+                }
+            )
+        )
+        try:
+            response = session.request(
+                status_url,
+                headers={
+                    "Accept": "text/plain, */*; q=0.01",
+                    "Referer": sso_url,
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+                timeout=10,
+            )
+            status = response.body.decode("utf-8", "replace").strip()
+        except (OSError, urllib.error.URLError):
+            time.sleep(1.5)
+            continue
+        if status != last_status:
+            if status == "2" and not announced_scan:
+                app_name = profile["qr"].get("app_name", "学校 APP")
+                print(
+                    f"\r二维码已扫描，请在 {app_name} 中确认登录……",
+                    end="",
+                    flush=True,
+                )
+                announced_scan = True
+            last_status = status
+        if status == "1":
+            print("\r手机已确认登录。", flush=True)
+            return "confirmed"
+        if status == "3":
+            return "expired"
+        time.sleep(1.5)
+    return "timeout"
+
+
+def complete_initial_qr_login(
+    session: Session,
+    profile: dict[str, Any],
+    *,
+    sso_url: str,
+    lt: str,
+    execution: str,
+    uuid: str,
+) -> dict[str, Any]:
+    services = urllib.parse.parse_qs(
+        urllib.parse.urlsplit(sso_url).query
+    ).get("service", [])
+    if not services:
+        raise RuntimeError("统一认证地址缺少 service 回调参数")
+    service_url = services[0]
+    action = (
+        f"{profile['cas_base']}{profile['identity']['login_path']}?"
+        + urllib.parse.urlencode(
+            {"display": "qrLogin", "service": service_url}
+        )
+    )
+    form = {
+        "lt": lt,
+        "uuid": uuid,
+        "cllt": "qrLogin",
+        "dllt": "generalLogin",
+        "execution": execution,
+        "_eventId": "submit",
+        "rmShown": "1",
+    }
+    result, chain = session.follow(
+        action,
+        method="POST",
+        data=form,
+        headers={
+            "Accept": (
+                "text/html,application/xhtml+xml,application/xml;"
+                "q=0.9,*/*;q=0.8"
+            ),
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Origin": profile["cas_base"],
+            "Referer": sso_url,
+        },
+    )
+    print(
+        "      "
+        + " -> ".join(
+            f"{status} {redact_url(url)}" for status, url in chain
+        )
+    )
+    parsed = urllib.parse.urlsplit(result.url)
+    if (
+        parsed.path.endswith(profile["portal"]["sso_page"])
+        and "ticket" in urllib.parse.parse_qs(parsed.query)
+    ):
+        return complete_portal(session, profile, result.url)
+    if "/reAuthCheck/" in parsed.path:
+        re_auth = read_json_from_script(
+            result.body.decode("utf-8-sig", "replace"),
+            "reAuthParams",
+        )
+        raise RuntimeError(
+            "扫码身份验证已完成，但学校仍要求额外的 "
+            f"{mfa_name(profile, str(re_auth.get('reAuthType')))}；"
+            "请改用普通账号密码模式"
+        )
+    raise RuntimeError(
+        "扫码后未取得 CAS 票据：" + visible_text(result.body)[:200]
+    )
+
+
+def login_with_qr(
+    session: Session,
+    profile: dict[str, Any],
+    *,
+    qr_image_path: Path | None,
+    timeout_seconds: int,
+    qr_style: str,
+    qr_open: bool,
+) -> dict[str, Any]:
+    print(f"[1/3] 获取 {profile['portal_driver']} 统一认证入口")
+    sso_url, lt, execution = get_qr_login_page(session, profile)
+    print(f"      {redact_url(sso_url)}")
+
+    for attempt in range(1, 4):
+        print(f"[2/3] 获取扫码令牌（第 {attempt}/3 次）")
+        uuid, image = create_initial_qr(session, profile, sso_url)
+        saved_image_path = qr_image_path or (
+            Path.cwd() / profile["qr"]["output_name"]
+        )
+        image_saved = False
+        try:
+            saved_image_path.parent.mkdir(parents=True, exist_ok=True)
+            saved_image_path.write_bytes(image)
+            try:
+                saved_image_path.chmod(0o600)
+            except OSError:
+                pass
+            image_saved = True
+        except OSError as error:
+            print(f"提示：无法保存二维码 PNG（{error}）")
+        matrix = png_to_qr_matrix(image)
+        effective_style = qr_style
+        if effective_style == "auto":
+            effective_style = "image" if os.name == "nt" else "dark"
+        if effective_style == "ansi" and os.name == "nt":
+            if not enable_windows_virtual_terminal():
+                effective_style = "image"
+        if effective_style == "ansi":
+            print("\x1b[2J\x1b[H", end="")
+        else:
+            print()
+        if effective_style == "image":
+            if image_saved and (qr_open or os.name == "nt"):
+                opened = open_image_file(saved_image_path)
+                if opened:
+                    print(
+                        "已自动打开二维码图片，请使用 "
+                        f"{profile['qr'].get('app_name', '学校 APP')} 扫描。"
+                    )
+                else:
+                    print("无法自动打开图片，请手动打开下面的二维码文件：")
+                print(f"二维码图片：{saved_image_path}")
+            elif image_saved:
+                print(
+                    "请打开下面的二维码图片并使用 "
+                    f"{profile['qr'].get('app_name', '学校 APP')} 扫描："
+                )
+                print(f"二维码图片：{saved_image_path}")
+            else:
+                print("二维码图片保存失败，改用终端方块显示。")
+                effective_style = "dark"
+        if effective_style != "image":
+            print(
+                "请使用 "
+                f"{profile['qr'].get('app_name', '学校 APP')} "
+                "扫描下面的二维码："
+            )
+            print(render_qr_terminal(matrix, style=effective_style))
+            if image_saved:
+                print(f"原始二维码图片：{saved_image_path}")
+        print(
+            f"等待手机确认，最长 {timeout_seconds} 秒。"
+            "按 Ctrl+C 可取消。",
+            flush=True,
+        )
+        status = wait_for_initial_qr(
+            session,
+            profile,
+            sso_url,
+            uuid,
+            timeout_seconds,
+        )
+        if status == "confirmed":
+            break
+        if status == "timeout":
+            raise RuntimeError("等待扫码确认超时")
+        print("\n二维码已失效，正在刷新。")
+    else:
+        raise RuntimeError("连续三次二维码失效，登录未完成")
+
+    print("[3/3] 回传 CAS 票据并完成校园网认证")
+    return complete_initial_qr_login(
+        session,
+        profile,
+        sso_url=sso_url,
+        lt=lt,
+        execution=execution,
+        uuid=uuid,
+    )
+
+
+def send_mfa_code(
+    session: Session,
+    profile: dict[str, Any],
+    re_auth: dict[str, Any],
+) -> dict[str, Any]:
+    account_type = str(re_auth.get("reAuthType", ""))
+    code_type_name = mfa_code_field(profile, account_type)
+    if not code_type_name:
+        raise RuntimeError(
+            f"当前二次认证类型为 {account_type}"
+            f"（{mfa_name(profile, account_type)}），"
+            "无法发送数字验证码"
+        )
+    response = session.request(
+        f"{profile['cas_base']}{profile['identity']['mfa_code_path']}",
+        method="POST",
+        data={
+            "userName": re_auth.get("reAuthUserId", ""),
+            "authCodeTypeName": code_type_name,
+        },
+        headers={
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "Content-Type": (
+                "application/x-www-form-urlencoded; charset=UTF-8"
+            ),
+            "Origin": profile["cas_base"],
+            "Referer": profile["cas_base"],
+            "X-Requested-With": "XMLHttpRequest",
+        },
+    )
+    data = json.loads(response.body.decode("utf-8"))
+    if data.get("res") not in {
+        "success",
+        "wechat_success",
+        "cpdaily_success",
+        "other_success",
+    }:
+        raise RuntimeError(
+            "发送验证码失败："
+            f"{data.get('returnMessage') or data.get('res') or '未知错误'}"
+        )
+    return data
+
+
+def authenticate_password(
+    session: Session,
+    profile: dict[str, Any],
+    username: str,
+) -> tuple[str, Any]:
+    print(f"[1/4] 获取 {profile['portal_driver']} 统一认证入口")
+    sso_url = get_sso_redirect(session, profile)
+    print(f"      {redact_url(sso_url)}")
+
+    print("[2/4] 建立 CAS 会话并检查验证码策略")
+    login_response = session.request(
+        sso_url,
+        headers={"Accept-Language": "zh-CN,zh;q=0.9"},
+    )
+    if login_response.status != 200:
+        raise RuntimeError(
+            f"统一认证页返回 HTTP {login_response.status}"
+        )
+    login_page = login_response.body.decode("utf-8-sig", "replace")
+    password_config = profile["password"]
+    salt = read_hidden_input(
+        login_page,
+        password_config["salt_field"],
+    )
+    execution = read_hidden_input(
+        login_page,
+        password_config["execution_field"],
+    )
+    try:
+        lt = read_hidden_input(
+            login_page,
+            password_config["login_ticket_field"],
+        )
+    except RuntimeError:
+        lt = ""
+
+    captcha_url = (
+        f"{profile['cas_base']}"
+        f"{profile['identity']['cas_captcha_path']}?"
+        + urllib.parse.urlencode({"username": username})
+    )
+    captcha_response = session.request(
+        captcha_url,
+        headers={
+            "Accept": "application/json",
+            "Referer": sso_url,
+            "X-Requested-With": "XMLHttpRequest",
+        },
+    )
+    captcha = json.loads(captcha_response.body.decode("utf-8"))
+    if captcha.get("isNeed"):
+        raise RuntimeError(
+            "该账号当前要求滑块验证码；脚本不会绕过它，"
+            "请先在浏览器完成一次登录。"
+        )
+
+    print("[3/4] 提交账号密码")
+    password = read_secret(
+        "统一身份认证密码（输入不回显）：",
+        "CAMPUS_AUTH_PASSWORD",
+    )
+    if not password:
+        raise RuntimeError("密码为空")
+    services = urllib.parse.parse_qs(
+        urllib.parse.urlsplit(sso_url).query
+    ).get("service", [])
+    if not services:
+        raise RuntimeError("统一认证地址缺少 service 回调参数")
+    service_url = services[0]
+    action = (
+        f"{profile['cas_base']}{profile['identity']['login_path']}?"
+        + urllib.parse.urlencode({"service": service_url})
+    )
+    form = {
+        "username": username,
+        "password": encrypt_password(password, salt),
+        "captcha": "",
+        "_eventId": "submit",
+        "cllt": "userNameLogin",
+        "dllt": "generalLogin",
+        "lt": lt,
+        "execution": execution,
+    }
+    result, chain = session.follow(
+        action,
+        method="POST",
+        data=form,
+        headers={
+            "Accept": (
+                "text/html,application/xhtml+xml,application/xml;"
+                "q=0.9,*/*;q=0.8"
+            ),
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Origin": profile["cas_base"],
+            "Referer": sso_url,
+        },
+    )
+    print(
+        "      "
+        + " -> ".join(
+            f"{status} {redact_url(url)}" for status, url in chain
+        )
+    )
+    if "/reAuthCheck/" in urllib.parse.urlsplit(result.url).path:
+        page = result.body.decode("utf-8-sig", "replace")
+        return "mfa", (read_json_from_script(page, "reAuthParams"), result.url)
+    parsed = urllib.parse.urlsplit(result.url)
+    if (
+        parsed.path.endswith(profile["portal"]["sso_page"])
+        and "ticket" in urllib.parse.parse_qs(parsed.query)
+    ):
+        return "ticket", result.url
+    error = re.search(
+        r'id="showErrorTip"[^>]*>([^<]+)<|'
+        r'class="form-error[^"]*"[^>]*>([^<]+)<',
+        page,
+        re.IGNORECASE,
+    ) if (page := result.body.decode("utf-8-sig", "replace")) else None
+    message = (
+        (error.group(1) or error.group(2))
+        if error
+        else visible_text(result.body)[:200]
+    )
+    raise RuntimeError(f"账号密码认证未完成：{message}")
+
+
+def complete_portal(
+    session: Session,
+    profile: dict[str, Any],
+    ticket_url: str,
+) -> dict[str, Any]:
+    parsed = urllib.parse.urlsplit(ticket_url)
+    api_url = (
+        f"{profile['portal_base']}{profile['portal']['sso_api']}?"
+        + parsed.query
+    )
+    response = session.request(
+        api_url,
+        headers={"Accept": "application/json", "Referer": ticket_url},
+    )
+    return json.loads(response.body.decode("utf-8"))
+
+
+def submit_mfa(
+    session: Session,
+    profile: dict[str, Any],
+    *,
+    username: str,
+    re_auth: dict[str, Any],
+    page_url: str,
+    resend: bool,
+    trust_device: bool,
+) -> dict[str, Any]:
+    account_type = str(re_auth.get("reAuthType", ""))
+    dynamic_types = {
+        str(value) for value in profile["mfa"].get("dynamic_types", [])
+    }
+    if account_type in dynamic_types and resend:
+        sent = send_mfa_code(session, profile, re_auth)
+        print(f"      已重发：{sent.get('returnMessage', '请查收验证码')}")
+
+    print("[4/4] 输入二次认证验证码")
+    code = read_secret(
+        f"{mfa_name(profile, account_type)}"
+        "（输入不回显）：",
+        "CAMPUS_AUTH_MFA_CODE",
+    ).strip()
+    if not code:
+        raise RuntimeError("验证码为空")
+    response = session.request(
+        f"{profile['cas_base']}"
+        f"{profile['identity']['reauth_submit_path']}",
+        method="POST",
+        data={
+            "service": re_auth["service"],
+            "reAuthType": account_type,
+            "isMultifactor": str(
+                re_auth.get("isMultifactor", "true")
+            ).lower(),
+            "password": "",
+            "dynamicCode": code,
+            "uuid": "",
+            "answer1": "",
+            "answer2": "",
+            "otpCode": (
+                code
+                if account_type == str(profile["mfa"].get("otp_type", ""))
+                else ""
+            ),
+            "skipTmpReAuth": "true" if trust_device else "false",
+        },
+        headers={
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "Content-Type": (
+                "application/x-www-form-urlencoded; charset=UTF-8"
+            ),
+            "Origin": profile["cas_base"],
+            "Referer": page_url,
+            "X-Requested-With": "XMLHttpRequest",
+        },
+    )
+    result = json.loads(response.body.decode("utf-8"))
+    if result.get("code") in {"reAuth_failed", "reAuth_unauthorized"}:
+        raise RuntimeError(
+            f"二次认证失败：{result.get('msg', result.get('code'))}"
+        )
+
+    login_url = (
+        f"{profile['cas_base']}{profile['identity']['login_path']}?"
+        + urllib.parse.urlencode({"service": re_auth["service"]})
+    )
+    login, chain = session.follow(
+        login_url,
+        headers={"Referer": page_url},
+    )
+    print(
+        "      "
+        + " -> ".join(
+            f"{status} {redact_url(url)}" for status, url in chain
+        )
+    )
+    parsed = urllib.parse.urlsplit(login.url)
+    if (
+        not parsed.path.endswith(profile["portal"]["sso_page"])
+        or "ticket" not in urllib.parse.parse_qs(parsed.query)
+    ):
+        raise RuntimeError(
+            "二次认证后未取得 CAS 票据："
+            + visible_text(login.body)[:200]
+        )
+    return complete_portal(session, profile, login.url)
+
+
+def get_portal_info(
+    session: Session,
+    profile: dict[str, Any],
+) -> dict[str, Any]:
+    callback = f"cb_{int(dt.datetime.now().timestamp() * 1000)}"
+    url = (
+        f"{profile['portal_base']}{profile['portal']['info_api']}?"
+        + urllib.parse.urlencode({"callback": callback})
+    )
+    response = session.request(url)
+    text = response.body.decode("utf-8", "replace").strip()
+    if text.startswith("{"):
+        return json.loads(text)
+    start = text.find("(")
+    end = text.rfind(")")
+    if start >= 0 and end > start:
+        return json.loads(text[start + 1 : end])
+    raise RuntimeError("无法解析校园网在线状态")
+
+
+def print_result(
+    session: Session,
+    profile: dict[str, Any],
+    result: dict[str, Any],
+) -> None:
+    print(f"{profile['portal_driver']} 认证结果：")
+    print(
+        json.dumps(
+            {
+                "code": result.get("code"),
+                "message": result.get("message"),
+                "error": result.get("error"),
+                "suc_msg": result.get("suc_msg"),
+                "redirect": (
+                    redact_url(result["Redirect"])
+                    if result.get("Redirect")
+                    else None
+                ),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    try:
+        info = get_portal_info(session, profile)
+        print(
+            json.dumps(
+                {
+                    "user_name": info.get("user_name"),
+                    "online_ip": info.get("online_ip"),
+                    "products_name": info.get("products_name"),
+                    "online_device_total": info.get(
+                        "online_device_total"
+                    ),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    except Exception:
+        pass
+
+
+def parse_arguments(
+    argv: list[str] | None = None,
+) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="轻量校园网认证客户端（SRun + CAS）",
+        epilog=HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--school",
+        default=os.environ.get("CAMPUS_AUTH_SCHOOL", ""),
+        help="学校配置 ID；只有一个配置时可省略",
+    )
+    parser.add_argument(
+        "--schools-dir",
+        type=Path,
+        default=DEFAULT_SCHOOLS_DIR,
+        help="学校配置目录",
+    )
+    parser.add_argument(
+        "--list-schools",
+        action="store_true",
+        help="列出可用的学校配置",
+    )
+    parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help="只校验学校配置，不执行登录",
+    )
+    parser.add_argument(
+        "username",
+        nargs="?",
+        default=os.environ.get("CAMPUS_AUTH_USERNAME", ""),
+        help="统一身份认证账号；省略时会交互输入",
+    )
+    parser.add_argument(
+        "--insecure",
+        action="store_true",
+        help="跳过 HTTPS 证书校验（仅用于证书链异常的受控环境）",
+    )
+    parser.add_argument(
+        "--qr",
+        action="store_true",
+        help="使用学校 APP 扫码登录，不输入账号和密码",
+    )
+    parser.add_argument(
+        "--qr-image",
+        type=Path,
+        help="同时把二维码 PNG 保存到指定路径",
+    )
+    parser.add_argument(
+        "--qr-timeout",
+        type=int,
+        default=None,
+        help="每个二维码的等待秒数，默认读取学校配置",
+    )
+    parser.add_argument(
+        "--qr-style",
+        choices=["auto", "dark", "light", "ansi", "image"],
+        default="auto",
+        help=(
+            "二维码显示方式：auto 在 Windows 打开图片、"
+            "其他系统显示深色方块；也可选 dark/light/ansi/image"
+        ),
+    )
+    parser.add_argument(
+        "--qr-open",
+        action="store_true",
+        help="打开保存的二维码 PNG；Windows 的 auto 模式会自动打开",
+    )
+    parser.add_argument(
+        "--trust-device",
+        action="store_true",
+        help="二次认证时向学校提交“信任此设备”",
+    )
+    parser.add_argument(
+        "--resend",
+        action="store_true",
+        help="重新发送二次认证验证码",
+    )
+    args = parser.parse_args(argv)
+    if args.qr_timeout is not None and args.qr_timeout < 30:
+        parser.error("--qr-timeout 不能小于 30 秒")
+    return args
+
+
+def main() -> int:
+    raw_arguments = sys.argv[1:]
+    parse_arguments_input = raw_arguments
+    if raw_arguments == ["help"]:
+        parse_arguments_input = ["--help"]
+    args = parse_arguments(parse_arguments_input)
+    schools_dir = args.schools_dir.resolve()
+    if args.list_schools:
+        profiles = list_school_profiles(schools_dir)
+        if not profiles:
+            raise RuntimeError(f"{schools_dir} 中没有学校配置")
+        print("可用学校：")
+        print_school_list(profiles, show_path=True)
+        return 0
+
+    profiles = list_school_profiles(schools_dir)
+    if not profiles:
+        raise RuntimeError(f"{schools_dir} 中没有学校配置")
+    if not raw_arguments:
+        selected_school = prompt_school_choice(profiles)
+    elif args.school:
+        selected_school = args.school
+    elif len(profiles) == 1:
+        selected_school = profiles[0][0]
+    elif sys.stdin.isatty():
+        selected_school = prompt_school_choice(profiles)
+    else:
+        raise RuntimeError(
+            "存在多个学校配置，请通过 --school 指定学校"
+        )
+    profile = load_school_profile(selected_school, schools_dir)
+    if args.check_config:
+        print(f"配置有效：{profile['_path']}")
+        print(f"学校：{profile['id']} - {profile['name']}")
+        print(
+            f"驱动：{profile['portal_driver']} + "
+            f"{profile['identity_driver']}"
+        )
+        print(f"扫码登录：{'启用' if profile['qr'].get('enabled') else '未启用'}")
+        return 0
+
+    if args.qr:
+        if not profile["qr"].get("enabled", False):
+            raise RuntimeError(f"{profile['name']} 未启用扫码登录")
+        session = Session(insecure=args.insecure)
+        result = login_with_qr(
+            session,
+            profile,
+            qr_image_path=args.qr_image,
+            timeout_seconds=(
+                args.qr_timeout
+                if args.qr_timeout is not None
+                else int(profile["qr"].get("default_timeout", 150))
+            ),
+            qr_style=args.qr_style,
+            qr_open=args.qr_open,
+        )
+        print_result(session, profile, result)
+        return 0
+
+    session = Session(insecure=args.insecure)
+    username = args.username.strip()
+    if not username:
+        if not sys.stdin.isatty():
+            raise RuntimeError(
+                "当前不是交互终端，请通过 "
+                "CAMPUS_AUTH_USERNAME 提供账号"
+            )
+        username = input("统一身份认证账号：").strip()
+    if not username:
+        raise RuntimeError("账号为空")
+    kind, value = authenticate_password(session, profile, username)
+    if kind == "ticket":
+        print_result(
+            session,
+            profile,
+            complete_portal(session, profile, value),
+        )
+        return 0
+    re_auth, page_url = value
+    account_type = str(re_auth.get("reAuthType", ""))
+    dynamic_types = {
+        str(item) for item in profile["mfa"].get("dynamic_types", [])
+    }
+    otp_type = str(profile["mfa"].get("otp_type", ""))
+    if account_type in dynamic_types:
+        sent = send_mfa_code(session, profile, re_auth)
+        print(
+            f"      已发送 {mfa_name(profile, account_type)}："
+            f"{sent.get('returnMessage', '请查收')}"
+        )
+    elif account_type == otp_type:
+        print("      当前为安全令牌 OTP，请从令牌读取 6 位数字")
+    else:
+        raise RuntimeError(
+            f"当前二次认证类型 {account_type}"
+            f"（{mfa_name(profile, account_type)}）"
+            "不支持本脚本的数字验证码流程"
+        )
+
+    result = submit_mfa(
+        session,
+        profile,
+        username=username,
+        re_auth=re_auth,
+        page_url=page_url,
+        resend=args.resend,
+        trust_device=args.trust_device,
+    )
+    print_result(session, profile, result)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("\n已取消。", file=sys.stderr)
+        raise SystemExit(130)
+    except Exception as error:
+        print(f"失败：{error}", file=sys.stderr)
+        raise SystemExit(1)

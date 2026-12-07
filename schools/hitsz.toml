@@ -1,0 +1,65 @@
+schema = 1
+id = "hitsz"
+name = "哈尔滨工业大学（深圳）"
+portal_driver = "srun"
+identity_driver = "cas"
+portal_base = "https://net.hitsz.edu.cn"
+cas_base = "https://ids.hit.edu.cn/authserver"
+verified_at = "2026-12-07"
+
+# 校园网门户（SRun）
+[portal]
+ac_id = "1"
+theme = "basic4"
+sso_api = "/v1/srun_portal_sso"
+sso_page = "/srun_portal_sso"
+info_api = "/cgi-bin/rad_user_info"
+
+# 统一身份认证（CAS）
+[identity]
+login_path = "/login"
+cas_captcha_path = "/checkNeedCaptcha.htl"
+qr_token_path = "/qrCode/getToken"
+qr_image_path = "/qrCode/getCode"
+qr_status_path = "/qrCode/getStatus.htl"
+reauth_submit_path = "/reAuthCheck/reAuthSubmit.do"
+mfa_code_path = "/dynamicCode/getDynamicCodeByReauth.do"
+
+# 登录页密码字段
+[password]
+cipher = "aes-cbc-prefix64"
+salt_field = "pwdEncryptSalt"
+execution_field = "execution"
+login_ticket_field = "lt"
+
+# 初始哈工大 APP 扫码登录
+[qr]
+enabled = true
+app_name = "哈工大 APP"
+default_timeout = 150
+output_name = "campus-auth-qr.png"
+
+# CAS 二次认证类型。不同学校可在此覆盖。
+[mfa]
+otp_type = "10"
+qr_type = "14"
+dynamic_types = ["3", "4", "5", "11", "12", "13", "15"]
+
+[mfa.names]
+"3" = "短信验证码"
+"4" = "企业微信验证码"
+"5" = "今日校园验证码"
+"10" = "安全令牌 OTP"
+"11" = "邮箱验证码"
+"12" = "钉钉验证码"
+"13" = "哈工大 APP/WeLink 验证码"
+"15" = "公众号验证码"
+
+[mfa.code_types]
+"3" = "reAuthDynamicCodeType"
+"4" = "reAuthWChatDynamicCodeType"
+"5" = "reAuthCpdailyDynamicCodeType"
+"11" = "reAuthEmailDynamicCodeType"
+"12" = "reAuthDingTalkDynamicCodeType"
+"13" = "reAuthWeLinkDynamicCodeType"
+"15" = "reAuthWeChatServiceDynamicCodeType"

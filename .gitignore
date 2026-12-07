@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.tmp
+.venv/
+.env
+
+# Authentication state and QR tokens must never be committed.
+campus-auth-qr.png
+login-qr.png
+*-mfa-state.json
+*.state.json

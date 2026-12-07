@@ -1,0 +1,186 @@
+# 手动添加学校配置
+
+当前核心只实现以下组合：
+
+- 门户：SRun
+- 统一认证：CAS
+- 密码格式：`aes-cbc-prefix64`
+
+如果学校使用 Dr.COM、Sangfor、OIDC、OAuth 或其他密码加密方式，应先修改核心适配器，不能只复制配置。
+
+## 工作流程
+
+1. 在 `schools/` 中创建 `<id>.toml`。
+2. 按下方模板填写非敏感配置。
+3. 校验 TOML：
+
+```bash
+python3 campus-auth.py --school <id> --check-config
+```
+
+4. 使用本人在当前终端测试：
+
+```bash
+python3 campus-auth.py --school <id>
+python3 campus-auth.py --school <id> --qr
+```
+
+5. 测试成功后再填写准确的 `verified_at`，并将 `verified` 设为 `true`。
+
+## TOML 模板
+
+将 `example`、域名和路径替换为学校实际值：
+
+```toml
+schema = 1
+id = "example"
+name = "示例大学"
+portal_driver = "srun"
+identity_driver = "cas"
+portal_base = "https://net.example.edu.cn"
+cas_base = "https://ids.example.edu.cn/authserver"
+verified_at = "2026-12-07"
+verified = false
+maintainer = "@github-name"
+
+[portal]
+ac_id = "1"
+theme = "basic4"
+sso_api = "/v1/srun_portal_sso"
+sso_page = "/srun_portal_sso"
+info_api = "/cgi-bin/rad_user_info"
+
+[identity]
+login_path = "/login"
+cas_captcha_path = "/checkNeedCaptcha.htl"
+qr_token_path = "/qrCode/getToken"
+qr_image_path = "/qrCode/getCode"
+qr_status_path = "/qrCode/getStatus.htl"
+reauth_submit_path = "/reAuthCheck/reAuthSubmit.do"
+mfa_code_path = "/dynamicCode/getDynamicCodeByReauth.do"
+
+[password]
+cipher = "aes-cbc-prefix64"
+salt_field = "pwdEncryptSalt"
+execution_field = "execution"
+login_ticket_field = "lt"
+
+[qr]
+enabled = true
+app_name = "示例大学 APP"
+default_timeout = 150
+output_name = "campus-auth-qr.png"
+
+[mfa]
+otp_type = "10"
+qr_type = "14"
+dynamic_types = ["3", "4", "5", "11", "12", "13", "15"]
+
+[mfa.names]
+"3" = "短信验证码"
+"4" = "企业微信验证码"
+"5" = "今日校园验证码"
+"10" = "安全令牌 OTP"
+"11" = "邮箱验证码"
+"12" = "钉钉验证码"
+"13" = "学校 APP/WeLink 验证码"
+"15" = "公众号验证码"
+
+[mfa.code_types]
+"3" = "reAuthDynamicCodeType"
+"4" = "reAuthWChatDynamicCodeType"
+"5" = "reAuthCpdailyDynamicCodeType"
+"11" = "reAuthEmailDynamicCodeType"
+"12" = "reAuthDingTalkDynamicCodeType"
+"13" = "reAuthWeLinkDynamicCodeType"
+"15" = "reAuthWeChatServiceDynamicCodeType"
+```
+
+## 字段说明
+
+| 字段 | 说明 |
+|---|---|
+| `schema` | 配置格式版本，目前固定为 `1` |
+| `id` | 必须与文件名一致，只能使用小写字母、数字、`-`、`_` |
+| `name` | 学校或校园网显示名称 |
+| `portal_driver` | 当前仅支持 `srun` |
+| `identity_driver` | 当前仅支持 `cas` |
+| `portal_base` | SRun 门户根地址，不包含具体接口路径 |
+| `cas_base` | CAS 根路径，不包含 `/login` |
+| `verified_at` | 最后一次真实测试成功的日期 |
+| `verified` | 是否已经由用户实际测试成功 |
+| `maintainer` | 可选的项目贡献者或 GitHub 标识 |
+| `portal.ac_id` | SRun 接入控制器 ID，通常是 `1` |
+| `portal.theme` | SRun 页面主题，常见值是 `basic4` |
+| `portal.sso_api` | 返回 CAS 登录地址的 SRun 接口 |
+| `portal.sso_page` | 接收 CAS ticket 的 SRun 页面路径 |
+| `portal.info_api` | 查询在线状态的接口路径 |
+| `identity.*` | CAS 登录、验证码、二维码和 MFA 路径 |
+| `password.cipher` | 当前只支持 `aes-cbc-prefix64` |
+| `password.*_field` | CAS 登录页隐藏字段的 `id` |
+| `qr.enabled` | 学校是否支持 APP 扫码登录 |
+| `qr.app_name` | 扫码提示中显示的 APP 名称 |
+| `mfa.*` | CAS 返回的 MFA 类型编号、名称和代码字段映射 |
+
+## 注意事项
+
+- 不要把账号、密码、Cookie、ticket 或二维码令牌写入 TOML。
+- 不要通过聊天、Issue 或 PR 提交真实凭据和完整认证日志。
+- 所有 `portal_base` 和 `cas_base` 应使用 HTTPS，除非学校明确只支持 HTTP。
+- 路径字段应保留开头的 `/`。
+- `ac_id` 建议写成字符串，例如 `"1"`。
+- 只有用户亲自完成真实登录测试后，才能把 `verified` 改为 `true`。
+- 如果认证成功后门户返回“IP 已在线”，可用于测试，但不能证明新设备一定能建立会话。
+
+## 可直接交给 Agent 的提示词
+
+复制下面整段给一个具备文件和终端访问权限的 Coding Agent：
+
+```text
+你正在为 campus-auth 仓库添加一个学校配置。
+
+仓库路径：
+<填写仓库绝对路径>
+
+目标学校：
+- ID：<填写小写 school-id>
+- 名称：<填写学校名称>
+- 校园网门户：<填写门户根地址>
+
+先阅读：
+1. README.md
+2. ADD_SCHOOL.md
+3. campus-auth.py
+4. schools/hitsz.toml
+
+你的任务：
+1. 确认该学校是否属于 SRun + CAS + aes-cbc-prefix64。
+2. 如果核心不支持该校的门户、认证或密码格式，停止修改配置，说明需要新增哪个适配器。
+3. 只创建或修改 schools/<ID>.toml，不修改其他学校配置。
+4. 优先使用 add_school.py 的自动探测流程；你也可以从脱敏后的跳转 URL 推断
+   portal_base、cas_base 和接口路径。
+5. 运行：
+   python3 campus-auth.py --school <ID> --check-config
+6. 请用户在自己的交互终端运行：
+   python3 campus-auth.py --school <ID>
+   或：
+   python3 campus-auth.py --school <ID> --qr
+7. 如果失败，只根据脱敏后的错误、HTTP 状态码和页面结构定位问题；要求用户提供
+   去掉 Cookie、ticket、账号、姓名和二维码令牌的诊断信息。
+8. 用户明确报告测试成功后，才填写 verified_at，并将 verified 改为 true。
+9. 最后运行 --check-config 和 --list-schools，确认配置可加载。
+
+安全限制：
+- 永远不要在聊天中要求用户发送密码、MFA 验证码、Cookie、ticket 或会话状态文件。
+- 不要把凭据写进 TOML、代码、注释、测试、日志、Issue 或 Git 提交。
+- 不要绕过验证码、MFA、限速或学校访问控制。
+- 不要新增个人信息、真实账号或完整认证 URL。
+- 未经用户明确要求，不要修改核心脚本。
+
+完成后输出：
+- 新增/修改的文件列表；
+- 支持的登录方式；
+- 配置校验结果；
+- 用户实际测试结果；
+- 已知限制和未验证项。
+```

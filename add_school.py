@@ -1,0 +1,592 @@
+#!/usr/bin/env python3
+"""Interactive wizard for adding and testing a school profile."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import importlib.util
+import json
+import os
+import re
+import sys
+import tempfile
+import urllib.parse
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+
+PROJECT_DIR = Path(__file__).resolve().parent
+CORE_PATH = PROJECT_DIR / "campus-auth.py"
+DEFAULT_SCHOOLS_DIR = PROJECT_DIR / "schools"
+HELP_EPILOG = """\
+工作流程：
+  1. 输入学校 ID、名称和校园网门户地址；
+  2. 自动探测 SRun SSO 接口和 CAS 地址；
+  3. 使用本人账号、密码和 MFA 实际测试登录；
+  4. 只有测试成功后才写入 schools/<id>.toml。
+
+凭据只保存在当前进程内存中，不会写入配置、状态文件或日志。
+"""
+DEFAULT_IDENTITY_PATHS = {
+    "login_path": "/login",
+    "cas_captcha_path": "/checkNeedCaptcha.htl",
+    "qr_token_path": "/qrCode/getToken",
+    "qr_image_path": "/qrCode/getCode",
+    "qr_status_path": "/qrCode/getStatus.htl",
+    "reauth_submit_path": "/reAuthCheck/reAuthSubmit.do",
+    "mfa_code_path": "/dynamicCode/getDynamicCodeByReauth.do",
+}
+DEFAULT_PASSWORD_FIELDS = {
+    "cipher": "aes-cbc-prefix64",
+    "salt_field": "pwdEncryptSalt",
+    "execution_field": "execution",
+    "login_ticket_field": "lt",
+}
+DEFAULT_MFA = {
+    "otp_type": "10",
+    "qr_type": "14",
+    "dynamic_types": ["3", "4", "5", "11", "12", "13", "15"],
+    "names": {
+        "3": "短信验证码",
+        "4": "企业微信验证码",
+        "5": "今日校园验证码",
+        "10": "安全令牌 OTP",
+        "11": "邮箱验证码",
+        "12": "钉钉验证码",
+        "13": "学校 APP/WeLink 验证码",
+        "15": "公众号验证码",
+    },
+    "code_types": {
+        "3": "reAuthDynamicCodeType",
+        "4": "reAuthWChatDynamicCodeType",
+        "5": "reAuthCpdailyDynamicCodeType",
+        "11": "reAuthEmailDynamicCodeType",
+        "12": "reAuthDingTalkDynamicCodeType",
+        "13": "reAuthWeLinkDynamicCodeType",
+        "15": "reAuthWeChatServiceDynamicCodeType",
+    },
+}
+
+
+def load_core() -> Any:
+    if not CORE_PATH.is_file():
+        raise RuntimeError(f"找不到核心脚本：{CORE_PATH}")
+    spec = importlib.util.spec_from_file_location("campus_auth_core", CORE_PATH)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("无法加载核心脚本")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def prompt(
+    label: str,
+    *,
+    default: str = "",
+    required: bool = True,
+) -> str:
+    suffix = f" [{default}]" if default else ""
+    while True:
+        value = input(f"{label}{suffix}：").strip()
+        if value:
+            return value
+        if default:
+            return default
+        if not required:
+            return ""
+        print("此项不能为空。")
+
+
+def prompt_yes_no(label: str, *, default: bool) -> bool:
+    marker = "Y/n" if default else "y/N"
+    while True:
+        value = input(f"{label} [{marker}]：").strip().lower()
+        if not value:
+            return default
+        if value in {"y", "yes", "是"}:
+            return True
+        if value in {"n", "no", "否"}:
+            return False
+        print("请输入 y 或 n。")
+
+
+def normalize_portal_base(value: str) -> str:
+    raw = value.strip()
+    if "://" not in raw:
+        raw = "https://" + raw
+    parsed = urllib.parse.urlsplit(raw)
+    if not parsed.netloc:
+        raise RuntimeError("门户地址格式不正确")
+    if parsed.path not in {"", "/"}:
+        print(f"检测到路径 {parsed.path}，将只使用站点根地址。")
+    return urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, "", "", "")
+    ).rstrip("/")
+
+
+def infer_cas_base(redirect_url: str) -> str:
+    parsed = urllib.parse.urlsplit(redirect_url)
+    path = parsed.path.rstrip("/")
+    marker = "/login"
+    index = path.rfind(marker)
+    if index < 0:
+        raise RuntimeError(
+            "无法从统一认证地址推断 CAS 根地址，请使用 --advanced"
+        )
+    base_path = path[:index]
+    return urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, base_path, "", "")
+    ).rstrip("/")
+
+
+def page_supports_qr(page: str) -> bool:
+    return (
+        'id="qrLoginForm"' in page
+        and re.search(
+            r'\bisQrLoginEnabled\s*=\s*"true"',
+            page,
+            re.IGNORECASE,
+        )
+        is not None
+    )
+
+
+def build_profile(
+    *,
+    school_id: str,
+    name: str,
+    portal_base: str,
+    cas_base: str,
+    ac_id: str,
+    theme: str,
+    qr_enabled: bool,
+    app_name: str,
+) -> dict[str, Any]:
+    return {
+        "schema": 1,
+        "id": school_id,
+        "name": name,
+        "portal_driver": "srun",
+        "identity_driver": "cas",
+        "portal_base": portal_base,
+        "cas_base": cas_base,
+        "verified_at": date.today().isoformat(),
+        "verified": True,
+        "portal": {
+            "ac_id": ac_id,
+            "theme": theme,
+            "sso_api": "/v1/srun_portal_sso",
+            "sso_page": "/srun_portal_sso",
+            "info_api": "/cgi-bin/rad_user_info",
+        },
+        "identity": dict(DEFAULT_IDENTITY_PATHS),
+        "password": dict(DEFAULT_PASSWORD_FIELDS),
+        "qr": {
+            "enabled": qr_enabled,
+            "app_name": app_name,
+            "default_timeout": 150,
+            "output_name": "campus-auth-qr.png",
+        },
+        "mfa": {
+            "otp_type": DEFAULT_MFA["otp_type"],
+            "qr_type": DEFAULT_MFA["qr_type"],
+            "dynamic_types": list(DEFAULT_MFA["dynamic_types"]),
+            "names": dict(DEFAULT_MFA["names"]),
+            "code_types": dict(DEFAULT_MFA["code_types"]),
+        },
+    }
+
+
+def ask_advanced_overrides(profile: dict[str, Any]) -> None:
+    print("\n高级配置：直接回车保留默认值。")
+    for key in (
+        "sso_api",
+        "sso_page",
+        "info_api",
+    ):
+        profile["portal"][key] = prompt(
+            f"portal.{key}",
+            default=profile["portal"][key],
+        )
+    for key in (
+        "login_path",
+        "cas_captcha_path",
+        "qr_token_path",
+        "qr_image_path",
+        "qr_status_path",
+        "reauth_submit_path",
+        "mfa_code_path",
+    ):
+        profile["identity"][key] = prompt(
+            f"identity.{key}",
+            default=profile["identity"][key],
+        )
+    for key in (
+        "salt_field",
+        "execution_field",
+        "login_ticket_field",
+    ):
+        profile["password"][key] = prompt(
+            f"password.{key}",
+            default=profile["password"][key],
+        )
+
+
+def discover_services(
+    core: Any,
+    *,
+    profile: dict[str, Any],
+    insecure: bool,
+) -> tuple[Any, str, str]:
+    session = core.Session(insecure=insecure)
+    print("\n正在探测 SRun 单点登录入口……")
+    sso_url = core.get_sso_redirect(session, profile)
+    print(f"SSO：{core.redact_url(sso_url)}")
+    cas_base = infer_cas_base(sso_url)
+    profile["cas_base"] = cas_base
+    print(f"CAS：{cas_base}")
+
+    response = session.request(
+        sso_url,
+        headers={"Accept-Language": "zh-CN,zh;q=0.9"},
+    )
+    if response.status != 200:
+        raise RuntimeError(f"CAS 登录页返回 HTTP {response.status}")
+    page = response.body.decode("utf-8-sig", "replace")
+    core.read_hidden_input(
+        page,
+        profile["password"]["salt_field"],
+    )
+    core.read_hidden_input(
+        page,
+        profile["password"]["execution_field"],
+    )
+    qr_enabled = page_supports_qr(page)
+    print(f"CAS 登录页检查通过；扫码登录：{'检测到' if qr_enabled else '未检测到'}")
+    return session, sso_url, page
+
+
+def assert_online(
+    core: Any,
+    session: Any,
+    profile: dict[str, Any],
+    expected_user: str | None,
+) -> None:
+    info = core.get_portal_info(session, profile)
+    online_user = str(info.get("user_name", ""))
+    online_ip = str(info.get("online_ip", ""))
+    if not online_user or not online_ip:
+        raise RuntimeError("门户未返回有效的在线账号/IP")
+    if expected_user and online_user != expected_user:
+        raise RuntimeError(
+            f"在线账号与测试账号不一致：{online_user} != {expected_user}"
+        )
+    print(f"测试成功：{online_user} 已在线，IP {online_ip}")
+
+
+def test_password_login(
+    core: Any,
+    *,
+    session: Any,
+    profile: dict[str, Any],
+) -> None:
+    username = prompt("统一身份认证测试账号")
+    kind, value = core.authenticate_password(
+        session,
+        profile,
+        username,
+    )
+    if kind == "ticket":
+        result = core.complete_portal(session, profile, value)
+    else:
+        re_auth, page_url = value
+        account_type = str(re_auth.get("reAuthType", ""))
+        dynamic_types = {
+            str(item)
+            for item in profile["mfa"].get("dynamic_types", [])
+        }
+        otp_type = str(profile["mfa"].get("otp_type", ""))
+        if account_type in dynamic_types:
+            sent = core.send_mfa_code(session, profile, re_auth)
+            print(
+                "验证码已发送："
+                f"{sent.get('returnMessage', '请查收')}"
+            )
+        elif account_type == otp_type:
+            print("请输入安全令牌 OTP。")
+        else:
+            raise RuntimeError(
+                "当前 MFA 类型未包含在默认配置中："
+                f"{account_type}"
+            )
+        result = core.submit_mfa(
+            session,
+            profile,
+            username=username,
+            re_auth=re_auth,
+            page_url=page_url,
+            resend=False,
+            trust_device=False,
+        )
+    if result.get("error"):
+        raise RuntimeError(f"门户认证失败：{result['error']}")
+    assert_online(core, session, profile, username)
+
+
+def test_qr_login(
+    core: Any,
+    *,
+    session: Any,
+    profile: dict[str, Any],
+) -> None:
+    result = core.login_with_qr(
+        session,
+        profile,
+        qr_image_path=None,
+        timeout_seconds=int(profile["qr"]["default_timeout"]),
+        qr_style="auto",
+        qr_open=False,
+    )
+    if result.get("error"):
+        raise RuntimeError(f"门户认证失败：{result['error']}")
+    assert_online(core, session, profile, None)
+
+
+def toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def render_school_toml(
+    profile: dict[str, Any],
+    *,
+    maintainer: str = "",
+) -> str:
+    lines = [
+        "schema = 1",
+        f"id = {toml_value(profile['id'])}",
+        f"name = {toml_value(profile['name'])}",
+        'portal_driver = "srun"',
+        'identity_driver = "cas"',
+        f"portal_base = {toml_value(profile['portal_base'])}",
+        f"cas_base = {toml_value(profile['cas_base'])}",
+        f"verified_at = {toml_value(profile['verified_at'])}",
+        "verified = true",
+    ]
+    if maintainer:
+        lines.append(f"maintainer = {toml_value(maintainer)}")
+
+    lines.extend(["", "[portal]"])
+    for key in ("ac_id", "theme", "sso_api", "sso_page", "info_api"):
+        lines.append(f"{key} = {toml_value(profile['portal'][key])}")
+
+    lines.extend(["", "[identity]"])
+    for key, value in profile["identity"].items():
+        lines.append(f"{key} = {toml_value(value)}")
+
+    lines.extend(["", "[password]"])
+    for key, value in profile["password"].items():
+        lines.append(f"{key} = {toml_value(value)}")
+
+    lines.extend(["", "[qr]"])
+    for key, value in profile["qr"].items():
+        lines.append(f"{key} = {toml_value(value)}")
+
+    lines.extend(
+        [
+            "",
+            "[mfa]",
+            f"otp_type = {toml_value(profile['mfa']['otp_type'])}",
+            f"qr_type = {toml_value(profile['mfa']['qr_type'])}",
+            "dynamic_types = ["
+            + ", ".join(
+                toml_value(value)
+                for value in profile["mfa"]["dynamic_types"]
+            )
+            + "]",
+            "",
+            "[mfa.names]",
+        ]
+    )
+    for key, value in profile["mfa"]["names"].items():
+        lines.append(f"{toml_value(key)} = {toml_value(value)}")
+    lines.extend(["", "[mfa.code_types]"])
+    for key, value in profile["mfa"]["code_types"].items():
+        lines.append(f"{toml_value(key)} = {toml_value(value)}")
+    return "\n".join(lines) + "\n"
+
+
+def write_profile(
+    path: Path,
+    profile: dict[str, Any],
+    *,
+    maintainer: str,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = render_school_toml(profile, maintainer=maintainer)
+    with tempfile.NamedTemporaryFile(
+        "w",
+        encoding="utf-8",
+        dir=path.parent,
+        delete=False,
+        prefix=f".{path.stem}-",
+        suffix=".tmp",
+    ) as file:
+        temporary_path = Path(file.name)
+        file.write(content)
+    os.replace(temporary_path, path)
+
+
+def parse_arguments() -> argparse.Namespace:
+    raw = sys.argv[1:]
+    if raw == ["help"]:
+        raw = ["--help"]
+    parser = argparse.ArgumentParser(
+        description="交互式测试并添加新的 SRun + CAS 学校配置",
+        epilog=HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--schools-dir",
+        type=Path,
+        default=DEFAULT_SCHOOLS_DIR,
+        help="学校配置输出目录",
+    )
+    parser.add_argument(
+        "--advanced",
+        action="store_true",
+        help="手动覆盖门户、CAS 和登录字段路径",
+    )
+    parser.add_argument(
+        "--insecure",
+        action="store_true",
+        help="跳过 HTTPS 证书校验（仅受控环境）",
+    )
+    return parser.parse_args(raw)
+
+
+def main() -> int:
+    args = parse_arguments()
+    if not sys.stdin.isatty():
+        raise RuntimeError("add_school.py 需要交互终端")
+
+    core = load_core()
+    schools_dir = args.schools_dir.resolve()
+    schools_dir.mkdir(parents=True, exist_ok=True)
+
+    print("校园配置添加向导")
+    print("只应测试本人账号；不会绕过 MFA，也不会保存凭据。")
+    school_id = prompt("学校 ID（仅限小写字母、数字、-、_）").lower()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", school_id):
+        raise RuntimeError("学校 ID 格式不正确")
+    output_path = schools_dir / f"{school_id}.toml"
+    if output_path.exists() and not prompt_yes_no(
+        f"{output_path.name} 已存在，是否覆盖",
+        default=False,
+    ):
+        raise RuntimeError("用户取消覆盖")
+
+    name = prompt("学校显示名称")
+    portal_base = normalize_portal_base(
+        prompt("校园网门户地址（例如 https://net.example.edu.cn）")
+    )
+    ac_id = prompt("SRun ac_id", default="1")
+    theme = prompt("SRun theme", default="basic4")
+
+    profile = build_profile(
+        school_id=school_id,
+        name=name,
+        portal_base=portal_base,
+        cas_base="",
+        ac_id=ac_id,
+        theme=theme,
+        qr_enabled=False,
+        app_name=f"{name} APP",
+    )
+    if args.advanced:
+        ask_advanced_overrides(profile)
+
+    session, _sso_url, page = discover_services(
+        core,
+        profile=profile,
+        insecure=args.insecure,
+    )
+    qr_enabled = page_supports_qr(page)
+    profile["qr"]["enabled"] = qr_enabled
+    if qr_enabled:
+        profile["qr"]["app_name"] = prompt(
+            "扫码使用的 APP 名称",
+            default=f"{name} APP",
+        )
+    else:
+        profile["qr"]["app_name"] = f"{name} APP"
+
+    core.validate_school_profile(
+        profile,
+        f"{output_path}（待保存）",
+        expected_id=school_id,
+    )
+
+    print("\n请选择实际登录测试方式：")
+    print("  [1] 账号密码 + 二次认证（推荐）")
+    print("  [2] 学校 APP 扫码")
+    while True:
+        method = input("请选择 [1-2]（回车选择 1）：").strip() or "1"
+        if method in {"1", "2"}:
+            break
+        print("请输入 1 或 2。")
+    if method == "2" and not qr_enabled:
+        raise RuntimeError("该登录页未检测到扫码认证")
+
+    print(
+        "\n即将进行真实认证测试。账号、密码和 MFA 仅保存在"
+        "当前进程内存中，不会写入配置文件。"
+    )
+    confirmation = input("输入 YES 继续：").strip()
+    if confirmation != "YES":
+        raise RuntimeError("用户未确认测试")
+
+    if method == "1":
+        test_password_login(
+            core,
+            session=session,
+            profile=profile,
+        )
+    else:
+        test_qr_login(
+            core,
+            session=session,
+            profile=profile,
+        )
+
+    maintainer = prompt(
+        "维护者/GitHub 标识（可选）",
+        required=False,
+    )
+    profile["verified_at"] = date.today().isoformat()
+    profile["verified"] = True
+    write_profile(
+        output_path,
+        profile,
+        maintainer=maintainer,
+    )
+    core.load_school_profile(school_id, schools_dir)
+    print(f"\n配置已写入并校验：{output_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("\n已取消。", file=sys.stderr)
+        raise SystemExit(130)
+    except Exception as error:
+        print(f"失败：{error}", file=sys.stderr)
+        raise SystemExit(1)
