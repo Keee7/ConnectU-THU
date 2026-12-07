@@ -5,7 +5,7 @@ portal_driver = "srun"
 identity_driver = "cas"
 portal_base = "https://net.hitsz.edu.cn"
 cas_base = "https://ids.hit.edu.cn/authserver"
-verified_at = "2026-12-07"
+verified_at = "2026-12-07" 
 
 # 校园网门户（SRun）
 [portal]
