@@ -55,6 +55,8 @@ python3 ConnectU.py help
 | `--qr-timeout <seconds>` | 单个二维码的等待时间 |
 | `--trust-device` | 二次认证时提交“信任此设备” |
 | `--resend` | 重新发送二次认证验证码 |
+| `--no-ping` | 认证成功后跳过公网连通性检测 |
+| `--ping-host <host>` | 指定 ping 目标，可重复使用 |
 | `--insecure` | 跳过 HTTPS 证书校验 |
 | `[username]` | 可选账号参数；省略时交互输入 |
 
@@ -88,6 +90,16 @@ python3 ConnectU.py --school <id> --check-config
 Windows CMD/PowerShell 下运行二维码模式时，程序会保存并自动打开
 `ConnectU-qr.png`，避免 CMD 字体把终端方块二维码拉变形。Linux、
 TrueNAS 默认直接在终端显示二维码。
+
+认证成功后会自动 ping 学校配置中的公网地址，默认包括
+`www.bing.com`、`1.1.1.1` 和 `223.5.5.5`，并逐项显示成功或失败：
+
+```bash
+python3 ConnectU.py --ping-host www.baidu.com
+python3 ConnectU.py --no-ping
+```
+
+至少一个目标 ping 成功时退出码为 `0`；全部失败时退出码为 `2`。
 
 常用二维码选项：
 

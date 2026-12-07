@@ -94,6 +94,11 @@ dynamic_types = ["3", "4", "5", "11", "12", "13", "15"]
 "12" = "reAuthDingTalkDynamicCodeType"
 "13" = "reAuthWeLinkDynamicCodeType"
 "15" = "reAuthWeChatServiceDynamicCodeType"
+
+[connectivity]
+enabled = true
+hosts = ["www.bing.com", "1.1.1.1", "223.5.5.5"]
+timeout_seconds = 3
 ```
 
 ## 字段说明
@@ -121,6 +126,9 @@ dynamic_types = ["3", "4", "5", "11", "12", "13", "15"]
 | `qr.enabled` | 学校是否支持 APP 扫码登录 |
 | `qr.app_name` | 扫码提示中显示的 APP 名称 |
 | `mfa.*` | CAS 返回的 MFA 类型编号、名称和代码字段映射 |
+| `connectivity.enabled` | 认证成功后是否检测公网连通性 |
+| `connectivity.hosts` | 需要 ping 的公网域名或 IP |
+| `connectivity.timeout_seconds` | 每个目标的 ping 超时秒数 |
 
 ## 注意事项
 

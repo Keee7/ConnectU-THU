@@ -37,6 +37,8 @@ QR_FG_BLACK = "\x1b[38;2;0;0;0m"
 QR_BG_WHITE = "\x1b[48;2;255;255;255m"
 QR_BG_BLACK = "\x1b[48;2;0;0;0m"
 ANSI_RESET = "\x1b[0m"
+DEFAULT_PING_HOSTS = ("www.bing.com", "1.1.1.1", "223.5.5.5")
+PING_HOST_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$")
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -60,6 +62,8 @@ HELP_EPILOG = """\
   --qr-timeout <seconds>       单个二维码的等待时间
   --trust-device               二次认证时提交“信任此设备”
   --resend                     重新发送二次认证验证码
+  --no-ping                    跳过认证后的公网连通性检测
+  --ping-host <host>           增加或覆盖连通性检测目标
   --insecure                   跳过 HTTPS 证书校验（仅受控环境）
   [username]                   可选账号参数；省略时交互输入
 
@@ -233,6 +237,34 @@ def validate_school_profile(
             f"{label} 使用了不支持的密码加密方式："
             f"{profile['password']['cipher']}"
         )
+    connectivity = profile.get("connectivity")
+    if connectivity is not None:
+        if not isinstance(connectivity, dict):
+            raise RuntimeError(f"{label} 的 [connectivity] 配置无效")
+        hosts = connectivity.get("hosts", list(DEFAULT_PING_HOSTS))
+        if not isinstance(hosts, list) or not hosts:
+            raise RuntimeError(
+                f"{label} 的 connectivity.hosts 必须是非空数组"
+            )
+        invalid_hosts = [
+            str(host)
+            for host in hosts
+            if not PING_HOST_PATTERN.fullmatch(str(host))
+        ]
+        if invalid_hosts:
+            raise RuntimeError(
+                f"{label} 包含无效 ping 主机：{', '.join(invalid_hosts)}"
+            )
+        timeout = connectivity.get("timeout_seconds", 3)
+        if (
+            not isinstance(timeout, int)
+            or isinstance(timeout, bool)
+            or not 1 <= timeout <= 30
+        ):
+            raise RuntimeError(
+                f"{label} 的 connectivity.timeout_seconds "
+                "必须是 1-30 的整数"
+            )
     profile["_path"] = label
     return profile
 
@@ -1511,6 +1543,108 @@ def print_result(
         pass
 
 
+def portal_result_succeeded(result: dict[str, Any]) -> bool:
+    if result.get("error"):
+        return False
+    message = str(result.get("message", "")).lower()
+    return (
+        result.get("code") == 0
+        or "success" in message
+        or "welcome" in message
+        or "already_online" in message
+    )
+
+
+def ping_host(host: str, timeout_seconds: int) -> bool:
+    ping_command = shutil.which("ping")
+    if not ping_command:
+        raise RuntimeError("系统中找不到 ping 命令")
+    if os.name == "nt":
+        command = [
+            ping_command,
+            "-n",
+            "1",
+            "-w",
+            str(timeout_seconds * 1000),
+            host,
+        ]
+    elif sys.platform == "darwin":
+        command = [
+            ping_command,
+            "-c",
+            "1",
+            "-W",
+            str(timeout_seconds * 1000),
+            host,
+        ]
+    else:
+        command = [
+            ping_command,
+            "-c",
+            "1",
+            "-W",
+            str(timeout_seconds),
+            host,
+        ]
+    try:
+        completed = subprocess.run(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout_seconds + 2,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return completed.returncode == 0
+
+
+def run_connectivity_checks(
+    profile: dict[str, Any],
+    *,
+    host_override: list[str] | None = None,
+) -> bool:
+    settings = profile.get("connectivity", {})
+    if host_override is None and not settings.get("enabled", True):
+        print("\n公网连通性检测：已按配置禁用。")
+        return True
+    hosts = host_override or settings.get("hosts") or list(DEFAULT_PING_HOSTS)
+    timeout_seconds = int(settings.get("timeout_seconds", 3))
+    print("\n公网连通性检测：")
+    results: list[tuple[str, bool]] = []
+    for host in hosts:
+        success = ping_host(str(host), timeout_seconds)
+        results.append((str(host), success))
+        print(f"  [{'成功' if success else '失败'}] {host}")
+    successful = sum(1 for _, success in results if success)
+    overall = successful > 0
+    print(
+        f"结果：{successful}/{len(results)} 个目标可连通；"
+        f"总体{'成功' if overall else '失败'}"
+    )
+    return overall
+
+
+def finalize_login(
+    session: Session,
+    profile: dict[str, Any],
+    result: dict[str, Any],
+    *,
+    skip_ping: bool,
+    ping_hosts: list[str] | None,
+) -> int:
+    print_result(session, profile, result)
+    if not portal_result_succeeded(result):
+        return 1
+    if skip_ping:
+        print("\n公网连通性检测：已跳过。")
+        return 0
+    return 0 if run_connectivity_checks(
+        profile,
+        host_override=ping_hosts,
+    ) else 2
+
+
 def parse_arguments(
     argv: list[str] | None = None,
 ) -> argparse.Namespace:
@@ -1591,9 +1725,31 @@ def parse_arguments(
         action="store_true",
         help="重新发送二次认证验证码",
     )
+    parser.add_argument(
+        "--no-ping",
+        action="store_true",
+        help="认证成功后跳过公网连通性检测",
+    )
+    parser.add_argument(
+        "--ping-host",
+        action="append",
+        dest="ping_hosts",
+        metavar="HOST",
+        help="指定连通性检测目标，可重复使用并覆盖配置中的地址",
+    )
     args = parser.parse_args(argv)
     if args.qr_timeout is not None and args.qr_timeout < 30:
         parser.error("--qr-timeout 不能小于 30 秒")
+    if args.ping_hosts:
+        invalid = [
+            host
+            for host in args.ping_hosts
+            if not PING_HOST_PATTERN.fullmatch(host)
+        ]
+        if invalid:
+            parser.error(
+                "无效的 --ping-host：" + ", ".join(invalid)
+            )
     return args
 
 
@@ -1636,6 +1792,21 @@ def main() -> int:
             f"{profile['identity_driver']}"
         )
         print(f"扫码登录：{'启用' if profile['qr'].get('enabled') else '未启用'}")
+        connectivity = profile.get("connectivity", {})
+        print(
+            "公网连通性检测："
+            + (
+                ", ".join(
+                    str(host)
+                    for host in connectivity.get(
+                        "hosts",
+                        DEFAULT_PING_HOSTS,
+                    )
+                )
+                if connectivity.get("enabled", True)
+                else "未启用"
+            )
+        )
         return 0
 
     if args.qr:
@@ -1654,8 +1825,13 @@ def main() -> int:
             qr_style=args.qr_style,
             qr_open=args.qr_open,
         )
-        print_result(session, profile, result)
-        return 0
+        return finalize_login(
+            session,
+            profile,
+            result,
+            skip_ping=args.no_ping,
+            ping_hosts=args.ping_hosts,
+        )
 
     session = Session(insecure=args.insecure)
     username = args.username.strip()
@@ -1670,12 +1846,14 @@ def main() -> int:
         raise RuntimeError("账号为空")
     kind, value = authenticate_password(session, profile, username)
     if kind == "ticket":
-        print_result(
+        result = complete_portal(session, profile, value)
+        return finalize_login(
             session,
             profile,
-            complete_portal(session, profile, value),
+            result,
+            skip_ping=args.no_ping,
+            ping_hosts=args.ping_hosts,
         )
-        return 0
     re_auth, page_url = value
     account_type = str(re_auth.get("reAuthType", ""))
     dynamic_types = {
@@ -1706,8 +1884,13 @@ def main() -> int:
         resend=args.resend,
         trust_device=args.trust_device,
     )
-    print_result(session, profile, result)
-    return 0
+    return finalize_login(
+        session,
+        profile,
+        result,
+        skip_ping=args.no_ping,
+        ping_hosts=args.ping_hosts,
+    )
 
 
 if __name__ == "__main__":

@@ -68,6 +68,11 @@ DEFAULT_MFA = {
         "15": "reAuthWeChatServiceDynamicCodeType",
     },
 }
+DEFAULT_CONNECTIVITY = {
+    "enabled": True,
+    "hosts": ["www.bing.com", "1.1.1.1", "223.5.5.5"],
+    "timeout_seconds": 3,
+}
 
 
 def load_core() -> Any:
@@ -196,6 +201,11 @@ def build_profile(
             "dynamic_types": list(DEFAULT_MFA["dynamic_types"]),
             "names": dict(DEFAULT_MFA["names"]),
             "code_types": dict(DEFAULT_MFA["code_types"]),
+        },
+        "connectivity": {
+            "enabled": DEFAULT_CONNECTIVITY["enabled"],
+            "hosts": list(DEFAULT_CONNECTIVITY["hosts"]),
+            "timeout_seconds": DEFAULT_CONNECTIVITY["timeout_seconds"],
         },
     }
 
@@ -419,6 +429,22 @@ def render_school_toml(
     lines.extend(["", "[mfa.code_types]"])
     for key, value in profile["mfa"]["code_types"].items():
         lines.append(f"{toml_value(key)} = {toml_value(value)}")
+    lines.extend(
+        [
+            "",
+            "[connectivity]",
+            "enabled = "
+            + toml_value(profile["connectivity"]["enabled"]),
+            "hosts = ["
+            + ", ".join(
+                toml_value(value)
+                for value in profile["connectivity"]["hosts"]
+            )
+            + "]",
+            "timeout_seconds = "
+            + toml_value(profile["connectivity"]["timeout_seconds"]),
+        ]
+    )
     return "\n".join(lines) + "\n"
 
 
