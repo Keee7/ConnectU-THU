@@ -1,0 +1,22 @@
+schema = 1
+id = "nju"
+name = "南京大学"
+portal_driver = "drcom"
+identity_driver = "local"
+portal_base = "https://p.nju.edu.cn"
+verified_at = "2026-12-07"
+verified = true
+
+# 门户是 Dr.COM 的 v1 JSON 接口（不是 /drcom/login 也不是 /eportal/portal/login）
+[drcom]
+variant = "v1"
+login_url = "https://p.nju.edu.cn/api/portal/v1/login"
+status_url = "https://p.nju.edu.cn/api/portal/v1/getinfo"
+domain = "default"
+content_type = "urlencoded"
+password_mode = "plain"
+
+[connectivity]
+enabled = true
+hosts = ["www.bing.com", "114.114.114.114", "223.5.5.5"]
+timeout_seconds = 3

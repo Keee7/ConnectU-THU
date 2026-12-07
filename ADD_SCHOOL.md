@@ -7,7 +7,8 @@
 - 密码格式：`aes-cbc-prefix64`
 - 门户：Dr.COM 旧式 `/drcom/login`
 - 门户：Dr.COM ePortal `/eportal/portal/login`
-- Dr.COM 本地账号密码与 JSONP 状态查询
+- 门户：Dr.COM v1 JSON 接口 `/api/portal/v1/login`
+- Dr.COM 本地账号密码与 JSONP / JSON 状态查询
 
 如果学校使用 Sangfor、OIDC、OAuth 或其他密码加密方式，应先修改核心适配器，不能只复制配置。
 
@@ -142,6 +143,41 @@ timeout_seconds = 3
 `/drcom/login`。旧式接口还可以通过 `[drcom.extra_login]` 添加或覆盖
 `0MKKey`、`R1`、`R3`、`para` 等字段。
 
+### Dr.COM v1 JSON 模板
+
+部分 Dr.COM 门户（例如南京大学 `p.nju.edu.cn`）已换成 v1 JSON 接口：
+登录是 `POST /api/portal/v1/login`，请求体是 JSON，状态查询是
+`GET /api/portal/v1/getinfo` 且在线记录放在 `results.rows` 里。
+
+```toml
+schema = 1
+id = "example-v1"
+name = "示例大学 Dr.COM v1"
+portal_driver = "drcom"
+identity_driver = "local"
+portal_base = "https://p.example.edu.cn"
+verified = false
+maintainer = "@github-name"
+
+[drcom]
+variant = "v1"
+login_url = "https://p.example.edu.cn/api/portal/v1/login"
+status_url = "https://p.example.edu.cn/api/portal/v1/getinfo"
+domain = "default"
+content_type = "urlencoded"
+password_mode = "plain"
+
+[connectivity]
+enabled = true
+hosts = ["www.bing.com", "114.114.114.114", "223.5.5.5"]
+timeout_seconds = 3
+```
+
+`content_type` 默认 `"urlencoded"`，与官方门户 jQuery 实际发出的请求头一致；
+若门户要求严格的 JSON 请求头，改成 `"json"`。v1 变体的成功判定看
+`reply_code == 0`，失败信息取 `results.io_reply_msg`，并会把
+`E002/E013/E028`（并发在线）、`E019`–`E032`（密码策略）翻译成中文提示。
+
 当前 Dr.COM 驱动支持普通账号密码和可选的 Base64 密码模式，不包含需要
 学校额外密钥的 MD5 challenge 变体。若门户返回 `en_md5=1`，应提交脱敏后的
 门户脚本和接口抓包，再扩展核心。
@@ -174,12 +210,14 @@ timeout_seconds = 3
 | `connectivity.enabled` | 认证成功后是否检测公网连通性 |
 | `connectivity.hosts` | 需要 ping 的公网域名或 IP |
 | `connectivity.timeout_seconds` | 每个目标的 ping 超时秒数 |
-| `drcom.variant` | `eportal` 或 `legacy` |
+| `drcom.variant` | `eportal`、`legacy` 或 `v1` |
 | `drcom.login_url` | Dr.COM 登录接口 |
 | `drcom.status_url` | Dr.COM 在线状态接口 |
 | `drcom.account_prefix` | 部分门户要求的账号前缀 |
 | `drcom.password_mode` | `plain` 或 `base64` |
 | `drcom.extra_login` | 额外或需要覆盖的登录参数 |
+| `drcom.domain` | 仅 `v1`：登录请求体里的 `domain`，通常是 `default` |
+| `drcom.content_type` | 仅 `v1`：`urlencoded` 或 `json` |
 
 ## 注意事项
 
@@ -213,7 +251,7 @@ timeout_seconds = 3
 4. schools/hitsz.toml
 
 你的任务：
-1. 确认该学校属于 SRun + CAS，还是 Dr.COM `legacy`/`eportal`。
+1. 确认该学校属于 SRun + CAS，还是 Dr.COM `legacy`/`eportal`/`v1`。
 2. 如果核心不支持该校的门户、认证或密码格式，停止修改配置，说明需要新增哪个适配器。
 3. 只创建或修改 schools/<ID>.toml，不修改其他学校配置。
 4. 优先使用 add_school.py 的自动探测流程；你也可以从脱敏后的跳转 URL 推断

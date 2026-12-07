@@ -1,6 +1,6 @@
 # ConnectU
 
-通用校园网认证脚本，目前支持 SRun + CAS 和 Dr.COM `legacy`/`eportal`。
+通用校园网认证脚本，目前支持 SRun + CAS 和 Dr.COM `legacy`/`eportal`/`v1`。
 
 运行只需要文件：
 
@@ -70,7 +70,7 @@ python3 ConnectU.py help
 python3 add_school.py
 ```
 
-向导支持 SRun + CAS 和 Dr.COM `legacy`/`eportal`，要求使用本人账号实际测试，测试成功后才写入
+向导支持 SRun + CAS 和 Dr.COM `legacy`/`eportal`/`v1`，要求使用本人账号实际测试，测试成功后才写入
 `schools/<id>.toml`。密码和 MFA 只保存在当前进程内存中。
 
 手动编写配置的完整 TOML 模板、字段说明和可交给其他 Agent 使用的提示词见：
@@ -119,6 +119,7 @@ python3 ConnectU.py --qr --qr-image ./login-qr.png
 
 ```text
 schools/hitsz.toml
+schools/NJU.toml
 ```
 
 新增学校时复制模板，修改 `id`、域名、路径和认证参数，并将文件名
@@ -131,11 +132,12 @@ password.cipher = "aes-cbc-prefix64"
 
 portal_driver = "drcom"
 identity_driver = "local"
-drcom.variant = "legacy" | "eportal"
+drcom.variant = "legacy" | "eportal" | "v1"
 ```
 
-Dr.COM 当前支持 JSONP 账号密码登录、在线状态查询和可选 Base64 密码。
-需要学校额外密钥的 MD5 challenge 变体尚未包含。
+Dr.COM 当前支持 JSONP 账号密码登录（`legacy`/`eportal`）、v1 JSON 接口
+登录（`/api/portal/v1/login` + `/api/portal/v1/getinfo`）、在线状态查询和
+可选 Base64 密码。需要学校额外密钥的 MD5 challenge 变体尚未包含。
 
 ## 依赖
 

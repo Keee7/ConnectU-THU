@@ -219,7 +219,33 @@ def build_drcom_profile(
     login_url: str,
     status_url: str,
     account_prefix: str = "",
+    content_type: str = "urlencoded",
+    domain: str = "default",
 ) -> dict[str, Any]:
+    drcom: dict[str, Any] = {
+        "variant": variant,
+        "login_url": login_url,
+        "status_url": status_url,
+        "account_prefix": account_prefix,
+        "account_suffix": "",
+        "password_mode": "plain",
+    }
+    if variant == "v1":
+        drcom["domain"] = domain
+        drcom["content_type"] = content_type
+    else:
+        drcom.update(
+            {
+                "login_callback": "dr1003",
+                "status_callback": "dr1002",
+                "login_method": "1",
+                "terminal_type": "1",
+                "lang": "zh-cn",
+                "js_version": "4.1.3",
+                "mac": "000000000000",
+                "zero_mk_key": "123456",
+            }
+        )
     return {
         "schema": 1,
         "id": school_id,
@@ -229,22 +255,7 @@ def build_drcom_profile(
         "portal_base": portal_base,
         "verified_at": date.today().isoformat(),
         "verified": True,
-        "drcom": {
-            "variant": variant,
-            "login_url": login_url,
-            "status_url": status_url,
-            "login_callback": "dr1003",
-            "status_callback": "dr1002",
-            "account_prefix": account_prefix,
-            "account_suffix": "",
-            "password_mode": "plain",
-            "login_method": "1",
-            "terminal_type": "1",
-            "lang": "zh-cn",
-            "js_version": "4.1.3",
-            "mac": "000000000000",
-            "zero_mk_key": "123456",
-        },
+        "drcom": drcom,
         "connectivity": {
             "enabled": DEFAULT_CONNECTIVITY["enabled"],
             "hosts": list(DEFAULT_CONNECTIVITY["hosts"]),
@@ -625,31 +636,51 @@ def main() -> int:
     print("  [1] SRun + CAS")
     print("  [2] Dr.COM ePortal")
     print("  [3] Dr.COM 旧式接口")
+    print("  [4] Dr.COM v1 JSON 接口（/api/portal/v1/login）")
     while True:
-        driver_choice = input("请选择 [1-3]（回车选择 1）：").strip() or "1"
-        if driver_choice in {"1", "2", "3"}:
+        driver_choice = input("请选择 [1-4]（回车选择 1）：").strip() or "1"
+        if driver_choice in {"1", "2", "3", "4"}:
             break
-        print("请输入 1、2 或 3。")
+        print("请输入 1、2、3 或 4。")
 
     portal_base = normalize_portal_base(
         prompt("校园网门户地址（例如 https://net.example.edu.cn）")
     )
 
-    if driver_choice in {"2", "3"}:
-        variant = "eportal" if driver_choice == "2" else "legacy"
-        default_login_path = (
-            "/eportal/portal/login"
-            if variant == "eportal"
-            else "/drcom/login"
-        )
-        login_url = prompt(
-            "Dr.COM 登录接口 URL",
-            default=portal_base + default_login_path,
-        )
-        status_url = prompt(
-            "Dr.COM 在线状态接口 URL",
-            default=portal_base + "/drcom/chkstatus",
-        )
+    if driver_choice in {"2", "3", "4"}:
+        variant = {"2": "eportal", "3": "legacy", "4": "v1"}[driver_choice]
+        if variant == "v1":
+            login_url = prompt(
+                "Dr.COM 登录接口 URL",
+                default=portal_base + "/api/portal/v1/login",
+            )
+            status_url = prompt(
+                "Dr.COM 在线状态接口 URL",
+                default=portal_base + "/api/portal/v1/getinfo",
+            )
+            content_type = prompt(
+                "登录请求 Content-Type（urlencoded 或 json）",
+                default="urlencoded",
+            ).lower()
+            if content_type not in {"urlencoded", "json"}:
+                raise RuntimeError("Content-Type 只能是 urlencoded 或 json")
+            domain = prompt("登录域 domain", default="default")
+        else:
+            login_url = prompt(
+                "Dr.COM 登录接口 URL",
+                default=portal_base
+                + (
+                    "/eportal/portal/login"
+                    if variant == "eportal"
+                    else "/drcom/login"
+                ),
+            )
+            status_url = prompt(
+                "Dr.COM 在线状态接口 URL",
+                default=portal_base + "/drcom/chkstatus",
+            )
+            content_type = "urlencoded"
+            domain = "default"
         account_prefix = prompt(
             "Dr.COM 账号前缀（可留空）",
             required=False,
@@ -662,6 +693,8 @@ def main() -> int:
             login_url=login_url,
             status_url=status_url,
             account_prefix=account_prefix,
+            content_type=content_type,
+            domain=domain,
         )
         core.validate_school_profile(
             profile,
