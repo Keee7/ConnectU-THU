@@ -100,7 +100,7 @@ dynamic_types = ["3", "4", "5", "11", "12", "13", "15"]
 
 [connectivity]
 enabled = true
-hosts = ["www.bing.com", "1.1.1.1", "223.5.5.5"]
+hosts = ["www.bing.com", "114.114.114.114", "223.5.5.5"]
 timeout_seconds = 3
 ```
 
@@ -134,7 +134,7 @@ mac = "000000000000"
 
 [connectivity]
 enabled = true
-hosts = ["www.bing.com", "1.1.1.1", "223.5.5.5"]
+hosts = ["www.bing.com", "114.114.114.114", "223.5.5.5"]
 timeout_seconds = 3
 ```
 

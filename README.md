@@ -92,7 +92,7 @@ Windows CMD/PowerShell 下运行二维码模式时，程序会保存并自动打
 TrueNAS 默认直接在终端显示二维码。
 
 认证成功后会自动 ping 学校配置中的公网地址，默认包括
-`www.bing.com`、`1.1.1.1` 和 `223.5.5.5`，并逐项显示成功或失败：
+`www.bing.com`、`114.114.114.114` 和 `223.5.5.5`，并逐项显示成功或失败：
 
 ```bash
 python3 ConnectU.py --ping-host www.baidu.com

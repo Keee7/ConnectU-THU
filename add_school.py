@@ -70,7 +70,7 @@ DEFAULT_MFA = {
 }
 DEFAULT_CONNECTIVITY = {
     "enabled": True,
-    "hosts": ["www.bing.com", "1.1.1.1", "223.5.5.5"],
+    "hosts": ["www.bing.com", "114.114.114.114", "223.5.5.5"],
     "timeout_seconds": 3,
 }
 
