@@ -1,0 +1,64 @@
+# 重庆大学校园网配置
+#
+# 门户类型：Dr.COM ePortal（响应头 Server: DrcomServer1.0）
+# 与 hitsz.toml 的 SRun + CAS 不同：
+#   - 没有统一身份认证（CAS），用本地账号密码
+#   - 一次 GET 请求即可登录，密码不加密
+#   - 没有验证码、MFA、扫码登录
+#
+# 下列地址与参数均于 2026-12-07 在重庆大学校园网内实测。
+
+schema = 1
+id = "cqu"
+name = "重庆大学"
+portal_driver = "drcom"
+identity_driver = "local"
+portal_base = "http://login.cqu.edu.cn"
+# Dr.COM 门户不使用 CAS，留空
+cas_base = ""
+verified_at = "2026-12-07"
+verified = true
+
+[drcom]
+# ePortal 变体：/eportal/portal/login + user_account/user_password 参数
+variant = "eportal"
+
+# 注意 ePortal 服务在 801 端口；80 端口的 /eportal/ 路径返回 404
+login_url = "http://login.cqu.edu.cn:801/eportal/portal/login"
+status_url = "http://login.cqu.edu.cn/drcom/chkstatus"
+
+# 密码原样提交（该校门户不加密）
+password_mode = "plain"
+
+# JSONP 回调名，实测值
+login_callback = "dr1004"
+status_callback = "dr1002"
+
+# user_account = account_prefix + 账号 + account_suffix
+# 实测账号形如 <学号>@cmcc（移动）/ @ctc（电信）/ @cuc（联通），后缀由用户自己输入
+account_prefix = ",0,"
+account_suffix = ""
+
+# 登录请求的 Referer，门户的认证页面在这
+referer = "http://login.cqu.edu.cn:801/eportal/portal/page/bsdl.html"
+
+# 登录固定参数
+js_version = "4.2"
+lang = "zh-cn"
+terminal_type = "1"
+mac = "000000000000"
+
+# 状态查询接口需要额外参数（与登录不同）
+[drcom.extra_status]
+jsVersion = "4.X"
+v = "5505"
+lang = "zh"
+
+# 登录接口的其余固定参数
+[drcom.extra_login]
+v = "2589"
+
+[connectivity]
+enabled = true
+hosts = ["www.baidu.com", "223.5.5.5"]
+timeout_seconds = 3
