@@ -1,0 +1,40 @@
+# 清华大学校园网配置
+#
+# 门户类型：SRun4000 本地认证（challenge + xEncode）
+# 与 hitsz.toml 的 SRun + CAS 不同：
+#   - 直接在 SRun 门户完成认证，不跳转 CAS
+#   - 通过 /cgi-bin/get_challenge 获取动态挑战值，再对密码和载荷加密后提交 /cgi-bin/srun_portal
+#   - 默认访问校外（IPv4）网络；如需仅校内访问，可将 account_suffix 设为 "@tsinghua"
+#   - 如需 IPv6 门户认证，可将 portal_base 替换为 "https://auth6.tsinghua.edu.cn"
+schema = 1
+id = "thu"
+name = "清华大学"
+portal_driver = "srun"
+identity_driver = "local"
+portal_base = "https://auth4.tsinghua.edu.cn"
+verified = false
+
+[portal]
+ac_id = "1"
+theme = "pro"
+portal_page = "/srun_portal_pc"
+challenge_api = "/cgi-bin/get_challenge"
+auth_api = "/cgi-bin/srun_portal"
+info_api = "/cgi-bin/rad_user_info"
+ac_id_probe_urls = [
+  "http://login.tsinghua.edu.cn/index_1.html",
+  "http://detectportal.firefox.com/canonical.html",
+  "http://connect.rom.miui.com/generate_204",
+  "http://www.msftconnecttest.com/connecttest.txt",
+]
+n = 200
+type = 1
+enc_ver = "srun_bx1"
+double_stack = 0
+account_prefix = ""
+account_suffix = ""
+
+[connectivity]
+enabled = true
+hosts = ["www.bing.com", "114.114.114.114", "223.5.5.5"]
+timeout_seconds = 3

@@ -2,9 +2,8 @@
 
 当前核心实现以下认证组合：
 
-- 门户：SRun
-- 统一认证：CAS
-- 密码格式：`aes-cbc-prefix64`
+- 门户：SRun + 统一认证：CAS（密码格式 `aes-cbc-prefix64`）
+- 门户：SRun 本地认证（`/cgi-bin/get_challenge` + `/cgi-bin/srun_portal`，`xEncode` + `HMAC-MD5` + `SHA1`）
 - 门户：Dr.COM 旧式 `/drcom/login`
 - 门户：Dr.COM ePortal `/eportal/portal/login`
 - 门户：Dr.COM v1 JSON 接口 `/api/portal/v1/login`
@@ -105,6 +104,42 @@ hosts = ["www.bing.com", "114.114.114.114", "223.5.5.5"]
 timeout_seconds = 3
 ```
 
+### SRun 本地认证模板（challenge + xEncode）
+
+部分高校的 SRun 门户（例如清华大学 `auth4.tsinghua.edu.cn`）不经 CAS，而是通过
+`/cgi-bin/get_challenge` 获取挑战值，再对载荷进行 `xEncode` 与 `SHA1` 签名后提交到
+`/cgi-bin/srun_portal`：
+
+```toml
+schema = 1
+id = "example-srun-local"
+name = "示例大学 SRun 本地认证"
+portal_driver = "srun"
+identity_driver = "local"
+portal_base = "https://auth4.example.edu.cn"
+verified = false
+maintainer = "@github-name"
+
+[portal]
+ac_id = "1"
+theme = "pro"
+portal_page = "/srun_portal_pc"
+challenge_api = "/cgi-bin/get_challenge"
+auth_api = "/cgi-bin/srun_portal"
+info_api = "/cgi-bin/rad_user_info"
+n = 200
+type = 1
+enc_ver = "srun_bx1"
+double_stack = 0
+account_prefix = ""
+account_suffix = ""
+
+[connectivity]
+enabled = true
+hosts = ["www.bing.com", "114.114.114.114", "223.5.5.5"]
+timeout_seconds = 3
+```
+
 ### Dr.COM ePortal 模板
 
 ```toml
@@ -189,8 +224,8 @@ timeout_seconds = 3
 | `schema` | 配置格式版本，目前固定为 `1` |
 | `id` | 必须与文件名一致，只能使用小写字母、数字、`-`、`_` |
 | `name` | 学校或校园网显示名称 |
-| `portal_driver` | 当前仅支持 `srun` |
-| `identity_driver` | 当前仅支持 `cas` |
+| `portal_driver` | 支持 `srun`、`drcom` |
+| `identity_driver` | 支持 `cas`（配合 `srun`）、`local`（配合 `srun` 或 `drcom`） |
 | `portal_base` | SRun 门户根地址，不包含具体接口路径 |
 | `cas_base` | CAS 根路径，不包含 `/login` |
 | `verified_at` | 最后一次真实测试成功的日期 |

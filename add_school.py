@@ -210,6 +210,48 @@ def build_profile(
     }
 
 
+def build_srun_local_profile(
+    *,
+    school_id: str,
+    name: str,
+    portal_base: str,
+    ac_id: str,
+    theme: str,
+    portal_page: str = "/srun_portal_pc",
+    account_prefix: str = "",
+    account_suffix: str = "",
+) -> dict[str, Any]:
+    return {
+        "schema": 1,
+        "id": school_id,
+        "name": name,
+        "portal_driver": "srun",
+        "identity_driver": "local",
+        "portal_base": portal_base,
+        "verified_at": date.today().isoformat(),
+        "verified": True,
+        "portal": {
+            "ac_id": ac_id,
+            "theme": theme,
+            "portal_page": portal_page,
+            "challenge_api": "/cgi-bin/get_challenge",
+            "auth_api": "/cgi-bin/srun_portal",
+            "info_api": "/cgi-bin/rad_user_info",
+            "n": 200,
+            "type": 1,
+            "enc_ver": "srun_bx1",
+            "double_stack": 0,
+            "account_prefix": account_prefix,
+            "account_suffix": account_suffix,
+        },
+        "connectivity": {
+            "enabled": DEFAULT_CONNECTIVITY["enabled"],
+            "hosts": list(DEFAULT_CONNECTIVITY["hosts"]),
+            "timeout_seconds": DEFAULT_CONNECTIVITY["timeout_seconds"],
+        },
+    }
+
+
 def build_drcom_profile(
     *,
     school_id: str,
@@ -419,6 +461,30 @@ def test_qr_login(
     assert_online(core, session, profile, None)
 
 
+def test_srun_local_login(
+    core: Any,
+    *,
+    session: Any,
+    profile: dict[str, Any],
+) -> None:
+    username = prompt("校园网测试账号")
+    result = core.authenticate_srun_local(
+        session,
+        profile,
+        username,
+    )
+    if not result.get("success"):
+        raise RuntimeError(
+            "SRun 本地登录失败："
+            f"{result.get('message') or result.get('error') or '未知错误'}"
+        )
+    print(
+        "SRun 本地测试成功："
+        f"{result.get('user_name') or username}，"
+        f"IP {result.get('online_ip') or '未知'}"
+    )
+
+
 def test_drcom_login(
     core: Any,
     *,
@@ -466,13 +532,37 @@ def render_school_toml(
         f"verified_at = {toml_value(profile['verified_at'])}",
         "verified = true",
     ]
-    if profile["portal_driver"] == "srun":
+    if profile["portal_driver"] == "srun" and profile["identity_driver"] == "cas":
         lines.insert(
             5,
             f"cas_base = {toml_value(profile['cas_base'])}",
         )
     if maintainer:
         lines.append(f"maintainer = {toml_value(maintainer)}")
+
+    if profile["portal_driver"] == "srun" and profile["identity_driver"] == "local":
+        lines.extend(["", "[portal]"])
+        for key, value in profile["portal"].items():
+            lines.append(f"{key} = {toml_value(value)}")
+        lines.extend(
+            [
+                "",
+                "[connectivity]",
+                "enabled = "
+                + toml_value(profile["connectivity"]["enabled"]),
+                "hosts = ["
+                + ", ".join(
+                    toml_value(value)
+                    for value in profile["connectivity"]["hosts"]
+                )
+                + "]",
+                "timeout_seconds = "
+                + toml_value(
+                    profile["connectivity"]["timeout_seconds"]
+                ),
+            ]
+        )
+        return "\n".join(lines) + "\n"
 
     if profile["portal_driver"] == "drcom":
         lines.extend(["", "[drcom]"])
@@ -637,15 +727,65 @@ def main() -> int:
     print("  [2] Dr.COM ePortal")
     print("  [3] Dr.COM 旧式接口")
     print("  [4] Dr.COM v1 JSON 接口（/api/portal/v1/login）")
+    print("  [5] SRun 本地认证（challenge + xEncode）")
     while True:
-        driver_choice = input("请选择 [1-4]（回车选择 1）：").strip() or "1"
-        if driver_choice in {"1", "2", "3", "4"}:
+        driver_choice = input("请选择 [1-5]（回车选择 1）：").strip() or "1"
+        if driver_choice in {"1", "2", "3", "4", "5"}:
             break
-        print("请输入 1、2、3 或 4。")
+        print("请输入 1、2、3、4 或 5。")
 
     portal_base = normalize_portal_base(
         prompt("校园网门户地址（例如 https://net.example.edu.cn）")
     )
+
+    if driver_choice == "5":
+        ac_id = prompt("SRun ac_id", default="1")
+        theme = prompt("SRun theme", default="pro")
+        portal_page = prompt("SRun 登录页路径", default="/srun_portal_pc")
+        account_prefix = prompt("账号前缀（可留空）", required=False)
+        account_suffix = prompt("账号后缀（可留空）", required=False)
+        profile = build_srun_local_profile(
+            school_id=school_id,
+            name=name,
+            portal_base=portal_base,
+            ac_id=ac_id,
+            theme=theme,
+            portal_page=portal_page,
+            account_prefix=account_prefix,
+            account_suffix=account_suffix,
+        )
+        core.validate_school_profile(
+            profile,
+            f"{output_path}（待保存）",
+            expected_id=school_id,
+        )
+        print(
+            "\n即将进行真实 SRun 本地认证测试。账号和密码仅保存在"
+            "当前进程内存中，不会写入配置文件。"
+        )
+        confirmation = input("输入 YES 继续：").strip()
+        if confirmation != "YES":
+            raise RuntimeError("用户未确认测试")
+        session = core.Session(insecure=args.insecure)
+        test_srun_local_login(
+            core,
+            session=session,
+            profile=profile,
+        )
+        maintainer = prompt(
+            "维护者/GitHub 标识（可选）",
+            required=False,
+        )
+        profile["verified_at"] = date.today().isoformat()
+        profile["verified"] = True
+        write_profile(
+            output_path,
+            profile,
+            maintainer=maintainer,
+        )
+        core.load_school_profile(school_id, schools_dir)
+        print(f"\n配置已写入并校验：{output_path}")
+        return 0
 
     if driver_choice in {"2", "3", "4"}:
         variant = {"2": "eportal", "3": "legacy", "4": "v1"}[driver_choice]

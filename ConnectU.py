@@ -7,6 +7,8 @@ import argparse
 import base64
 import datetime as dt
 import getpass
+import hashlib
+import hmac
 import http.cookiejar
 import json
 import os
@@ -42,6 +44,45 @@ DEFAULT_PING_HOSTS = ("www.bing.com", "114.114.114.114", "223.5.5.5")
 PING_HOST_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$")
 DRCOM_VARIANTS = {"legacy", "eportal", "v1"}
 DRCOM_V1_CONTENT_TYPES = {"urlencoded", "json"}
+SRUN_BASE64_STD = (
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+)
+SRUN_BASE64_ALT = (
+    "LVoJPiCN2R8G90yg+hmFHuacZ1OWMnrsSTXkYpUq/3dlbfKwv6xztjI7DeBE45QA"
+)
+SRUN_BASE64_TABLE = str.maketrans(SRUN_BASE64_STD, SRUN_BASE64_ALT)
+SRUN_ERROR_MESSAGES = {
+    "E2531": "用户不存在",
+    "E2532": "两次认证间隔太短，请 10 秒后重试",
+    "E2533": "密码错误次数超过限制，请 5 分钟后重试",
+    "E2534": "有代理行为被暂时禁用",
+    "E2535": "认证系统已经被禁用",
+    "E2536": "授权已过期",
+    "E2553": "账号或密码错误",
+    "E2606": "用户被禁用",
+    "E2607": "产品被禁用",
+    "E2611": "当前设备非该账号绑定设备",
+    "E2613": "NAS PORT 绑定错误",
+    "E2614": "MAC 地址绑定错误",
+    "E2615": "IP 地址绑定错误",
+    "E2616": "用户已欠费",
+    "E2620": "已经在线了",
+    "E2621": "已经达到授权人数",
+    "E2806": "找不到符合条件的产品",
+    "E2807": "找不到符合条件的计费策略",
+    "E2808": "找不到符合条件的控制策略",
+    "E2833": "IP 不在 DHCP 表中，需要重新获取地址",
+    "E2840": "校内地址不允许访问外网",
+    "E2841": "IP 地址绑定错误",
+    "E2842": "IP 地址无需认证可直接上网",
+    "E2843": "IP 地址不在 IP 表中",
+    "E2844": "IP 地址在黑名单中",
+    "E2901": "第三方认证接口返回错误",
+    "ip_already_online_error": "当前 IP 已在线",
+    "not_online_error": "当前设备不在线",
+    "no_response_data_error": "认证服务无响应",
+    "user_must_modify_password": "请先在门户修改密码",
+}
 TITLE_LINES = (
     "       0011111000                                                                 000      0000      000",
     "     0111    0110                                                                 1110    01111     0011",
@@ -77,6 +118,7 @@ HELP_EPILOG = """\
   --resend                     重新发送二次认证验证码
   --no-ping                    跳过认证后的公网连通性检测
   --ping-host <host>           增加或覆盖连通性检测目标
+  --ac-id <id>                 手动指定 SRun 认证 ac_id
   --insecure                   跳过 HTTPS 证书校验（仅受控环境）
   [username]                   可选账号参数；省略时交互输入
 
@@ -187,76 +229,125 @@ def validate_school_profile(
     portal_driver = str(profile["portal_driver"]).lower()
     identity_driver = str(profile["identity_driver"]).lower()
     if portal_driver == "srun":
-        if identity_driver != "cas":
-            raise RuntimeError(
-                f"{label} 的 SRun 配置必须使用 identity_driver=\"cas\""
-            )
-        if not profile.get("cas_base"):
-            raise RuntimeError(f"{label} 缺少 cas_base")
-        for section in ("portal", "identity", "password", "qr", "mfa"):
-            if not isinstance(profile.get(section), dict):
-                raise RuntimeError(f"{label} 缺少 [{section}] 配置")
-        required_values = {
-            "portal.ac_id": profile["portal"].get("ac_id"),
-            "portal.theme": profile["portal"].get("theme"),
-            "portal.sso_api": profile["portal"].get("sso_api"),
-            "portal.sso_page": profile["portal"].get("sso_page"),
-            "portal.info_api": profile["portal"].get("info_api"),
-            "identity.login_path": profile["identity"].get("login_path"),
-            "identity.cas_captcha_path": profile["identity"].get(
-                "cas_captcha_path"
-            ),
-            "identity.reauth_submit_path": profile["identity"].get(
-                "reauth_submit_path"
-            ),
-            "identity.mfa_code_path": profile["identity"].get(
-                "mfa_code_path"
-            ),
-            "password.cipher": profile["password"].get("cipher"),
-            "password.salt_field": profile["password"].get("salt_field"),
-            "password.execution_field": profile["password"].get(
-                "execution_field"
-            ),
-            "password.login_ticket_field": profile["password"].get(
-                "login_ticket_field"
-            ),
-            "mfa.otp_type": profile["mfa"].get("otp_type"),
-            "mfa.dynamic_types": profile["mfa"].get("dynamic_types"),
-            "mfa.names": profile["mfa"].get("names"),
-            "mfa.code_types": profile["mfa"].get("code_types"),
-        }
-        missing = [
-            name for name, value in required_values.items() if not value
-        ]
-        if missing:
-            raise RuntimeError(
-                f"{label} 缺少配置项：{', '.join(missing)}"
-            )
-        if profile["qr"].get("enabled", False):
-            qr_values = {
-                "identity.qr_token_path": profile["identity"].get(
-                    "qr_token_path"
+        if identity_driver == "cas":
+            if not profile.get("cas_base"):
+                raise RuntimeError(f"{label} 缺少 cas_base")
+            for section in ("portal", "identity", "password", "qr", "mfa"):
+                if not isinstance(profile.get(section), dict):
+                    raise RuntimeError(f"{label} 缺少 [{section}] 配置")
+            required_values = {
+                "portal.ac_id": profile["portal"].get("ac_id"),
+                "portal.theme": profile["portal"].get("theme"),
+                "portal.sso_api": profile["portal"].get("sso_api"),
+                "portal.sso_page": profile["portal"].get("sso_page"),
+                "portal.info_api": profile["portal"].get("info_api"),
+                "identity.login_path": profile["identity"].get("login_path"),
+                "identity.cas_captcha_path": profile["identity"].get(
+                    "cas_captcha_path"
                 ),
-                "identity.qr_image_path": profile["identity"].get(
-                    "qr_image_path"
+                "identity.reauth_submit_path": profile["identity"].get(
+                    "reauth_submit_path"
                 ),
-                "identity.qr_status_path": profile["identity"].get(
-                    "qr_status_path"
+                "identity.mfa_code_path": profile["identity"].get(
+                    "mfa_code_path"
                 ),
-                "qr.output_name": profile["qr"].get("output_name"),
-                "qr.app_name": profile["qr"].get("app_name"),
+                "password.cipher": profile["password"].get("cipher"),
+                "password.salt_field": profile["password"].get("salt_field"),
+                "password.execution_field": profile["password"].get(
+                    "execution_field"
+                ),
+                "password.login_ticket_field": profile["password"].get(
+                    "login_ticket_field"
+                ),
+                "mfa.otp_type": profile["mfa"].get("otp_type"),
+                "mfa.dynamic_types": profile["mfa"].get("dynamic_types"),
+                "mfa.names": profile["mfa"].get("names"),
+                "mfa.code_types": profile["mfa"].get("code_types"),
             }
-            missing_qr = [
-                name for name, value in qr_values.items() if not value
+            missing = [
+                name for name, value in required_values.items() if not value
             ]
-            if missing_qr:
+            if missing:
                 raise RuntimeError(
-                    f"{label} 缺少扫码配置项：{', '.join(missing_qr)}"
+                    f"{label} 缺少配置项：{', '.join(missing)}"
                 )
-        if profile["password"]["cipher"] != "aes-cbc-prefix64":
+            if profile["qr"].get("enabled", False):
+                qr_values = {
+                    "identity.qr_token_path": profile["identity"].get(
+                        "qr_token_path"
+                    ),
+                    "identity.qr_image_path": profile["identity"].get(
+                        "qr_image_path"
+                    ),
+                    "identity.qr_status_path": profile["identity"].get(
+                        "qr_status_path"
+                    ),
+                    "qr.output_name": profile["qr"].get("output_name"),
+                    "qr.app_name": profile["qr"].get("app_name"),
+                }
+                missing_qr = [
+                    name for name, value in qr_values.items() if not value
+                ]
+                if missing_qr:
+                    raise RuntimeError(
+                        f"{label} 缺少扫码配置项：{', '.join(missing_qr)}"
+                    )
+            if profile["password"]["cipher"] != "aes-cbc-prefix64":
+                raise RuntimeError(
+                    f"{label} 使用了不支持的密码加密方式："
+                    f"{profile['password']['cipher']}"
+                )
+        elif identity_driver == "local":
+            parsed_base = urllib.parse.urlsplit(str(profile["portal_base"]))
+            if (
+                parsed_base.scheme not in {"http", "https"}
+                or not parsed_base.hostname
+            ):
+                raise RuntimeError(
+                    f"{label} 的 portal_base 不是有效 HTTP URL"
+                )
+            portal = profile.get("portal")
+            if not isinstance(portal, dict):
+                raise RuntimeError(f"{label} 缺少 [portal] 配置")
+            required_values = {
+                "portal.ac_id": portal.get("ac_id"),
+                "portal.challenge_api": portal.get("challenge_api"),
+                "portal.auth_api": portal.get("auth_api"),
+                "portal.info_api": portal.get("info_api"),
+            }
+            missing = [
+                name for name, value in required_values.items() if not value
+            ]
+            if missing:
+                raise RuntimeError(
+                    f"{label} 缺少配置项：{', '.join(missing)}"
+                )
+            for int_key in ("n", "type", "double_stack"):
+                if int_key in portal:
+                    val = portal[int_key]
+                    if not isinstance(val, int) or isinstance(val, bool):
+                        raise RuntimeError(
+                            f"{label} 的 portal.{int_key} 必须是整数"
+                        )
+            if portal.get("double_stack", 0) not in {0, 1}:
+                raise RuntimeError(
+                    f"{label} 的 portal.double_stack 必须是 0 或 1"
+                )
+            probe_urls = portal.get("ac_id_probe_urls")
+            if probe_urls is not None:
+                if not isinstance(probe_urls, list) or not all(
+                    isinstance(item, str)
+                    and urllib.parse.urlsplit(item).scheme in {"http", "https"}
+                    and urllib.parse.urlsplit(item).hostname
+                    for item in probe_urls
+                ):
+                    raise RuntimeError(
+                        f"{label} 的 portal.ac_id_probe_urls 必须是有效 HTTP URL 数组"
+                    )
+        else:
             raise RuntimeError(
-                f"{label} 使用了不支持的密码加密方式："
-                f"{profile['password']['cipher']}"
+                f"{label} 的 SRun 配置必须使用 "
+                'identity_driver="cas" 或 "local"'
             )
     elif portal_driver == "drcom":
         if identity_driver != "local":
@@ -1612,6 +1703,474 @@ def authenticate_drcom(
     return result
 
 
+def srun_xencode(message: str, key: str) -> bytes:
+    """Encrypt JSON payload string with SRun's modified XXTEA algorithm."""
+    if not message:
+        return b""
+
+    def to_words(text: str, include_length: bool) -> list[int]:
+        length = len(text)
+        words: list[int] = []
+        for index in range(0, length, 4):
+            value = ord(text[index])
+            if index + 1 < length:
+                value |= ord(text[index + 1]) << 8
+            if index + 2 < length:
+                value |= ord(text[index + 2]) << 16
+            if index + 3 < length:
+                value |= ord(text[index + 3]) << 24
+            words.append(value & 0xFFFFFFFF)
+        if include_length:
+            words.append(length)
+        return words
+
+    v = to_words(message, True)
+    k = to_words(key, False)
+    while len(k) < 4:
+        k.append(0)
+    n = len(v) - 1
+    z = v[n]
+    y = v[0]
+    delta = 0x86014019 | 0x183639A0
+    rounds = 6 + 52 // (n + 1)
+    total = 0
+    while rounds > 0:
+        rounds -= 1
+        total = (total + delta) & 0xFFFFFFFF
+        e = (total >> 2) & 3
+        for pos in range(n):
+            y = v[pos + 1]
+            mix = (z >> 5) ^ ((y << 2) & 0xFFFFFFFF)
+            mix = (mix + (((y >> 3) ^ ((z << 4) & 0xFFFFFFFF)) ^ (total ^ y))) & 0xFFFFFFFF
+            mix = (mix + (k[(pos & 3) ^ e] ^ z)) & 0xFFFFFFFF
+            z = v[pos] = (v[pos] + mix) & 0xFFFFFFFF
+        y = v[0]
+        mix = (z >> 5) ^ ((y << 2) & 0xFFFFFFFF)
+        mix = (mix + (((y >> 3) ^ ((z << 4) & 0xFFFFFFFF)) ^ (total ^ y))) & 0xFFFFFFFF
+        mix = (mix + (k[(n & 3) ^ e] ^ z)) & 0xFFFFFFFF
+        z = v[n] = (v[n] + mix) & 0xFFFFFFFF
+
+    output = bytearray()
+    for word in v:
+        output.extend(
+            (
+                word & 0xFF,
+                (word >> 8) & 0xFF,
+                (word >> 16) & 0xFF,
+                (word >> 24) & 0xFF,
+            )
+        )
+    return bytes(output)
+
+
+def srun_encode_info(info: dict[str, Any], token: str) -> str:
+    """Encode SRun user info dictionary into `{SRBX1}...` payload."""
+    payload = json.dumps(info, separators=(",", ":"), ensure_ascii=False)
+    encoded = base64.b64encode(srun_xencode(payload, token)).decode("ascii")
+    return "{SRBX1}" + encoded.translate(SRUN_BASE64_TABLE)
+
+
+def srun_hmac_md5(password: str, token: str) -> str:
+    """Compute SRun HMAC-MD5 password digest keyed by the challenge token."""
+    return hmac.new(
+        token.encode("utf-8"),
+        password.encode("utf-8"),
+        hashlib.md5,
+    ).hexdigest()
+
+
+def srun_error_message(data: dict[str, Any]) -> str:
+    """Format a human-readable SRun portal status/error message."""
+    ecode = str(data.get("ecode") or "").strip()
+    error_msg = str(data.get("error_msg") or "").strip()
+    error = str(data.get("error") or "").strip()
+    suc_msg = str(data.get("suc_msg") or "").strip()
+    ploy_msg = str(data.get("ploy_msg") or "").strip()
+
+    for key in (ecode, error_msg, error, suc_msg):
+        if key in SRUN_ERROR_MESSAGES:
+            base = SRUN_ERROR_MESSAGES[key]
+            if error_msg and error_msg != key and error_msg not in base:
+                return f"{base}（{error_msg}）"
+            return base
+
+    if ploy_msg and not ploy_msg.startswith("E0000"):
+        code_prefix = ploy_msg.split(":", 1)[0].strip()
+        if code_prefix in SRUN_ERROR_MESSAGES:
+            return SRUN_ERROR_MESSAGES[code_prefix]
+        return ploy_msg
+    for candidate in (error_msg, suc_msg, error):
+        if candidate and candidate != "ok":
+            return candidate
+    return ""
+
+
+def request_srun_jsonp(
+    session: Session,
+    *,
+    url: str,
+    params: dict[str, Any],
+    callback: str,
+    referer: str,
+) -> dict[str, Any]:
+    """Send a SRun JSONP GET request and return the decoded JSON object."""
+    pairs = [(str(k), str(v)) for k, v in params.items()]
+    pairs.append(("_", str(int(time.time() * 1000))))
+    response = session.request(
+        append_query(url, pairs),
+        headers={
+            "Accept": "text/javascript, application/javascript, */*; q=0.01",
+            "Referer": referer,
+            "X-Requested-With": "XMLHttpRequest",
+        },
+    )
+    if not 200 <= response.status < 300:
+        raise RuntimeError(f"SRun 接口返回 HTTP {response.status}")
+    text = response.body.decode("utf-8", "replace")
+    return parse_jsonp_object(text, expected_callback=callback)
+
+
+def _extract_srun_ac_id(text: str) -> str | None:
+    for pattern in (
+        r"[?&]ac_id=(\d+)",
+        r"/index_(\d+)\.html",
+        r"\bacid\s*:\s*[\"'](\d+)[\"']",
+    ):
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            return match.group(1)
+    return None
+
+
+def probe_srun_ac_id(
+    session: Session,
+    probe_urls: list[str],
+) -> str | None:
+    """Probe non-portal HTTP URLs to capture captive-portal redirected ac_id."""
+    fallback_candidate: str | None = None
+    for probe_url in probe_urls:
+        current_url = probe_url
+        for _ in range(4):
+            try:
+                response = session.request(
+                    current_url,
+                    headers={"Accept-Language": "zh-CN,zh;q=0.9"},
+                    timeout=3,
+                )
+            except Exception:
+                break
+            location = response.headers.get("Location") or ""
+            body = response.body.decode("utf-8-sig", "replace")
+            candidates = [location, body]
+            if response.url != probe_url:
+                candidates.append(response.url)
+            for candidate_text in candidates:
+                if not candidate_text:
+                    continue
+                found = _extract_srun_ac_id(candidate_text)
+                if found:
+                    if found != "1":
+                        return found
+                    fallback_candidate = found
+            if response.status in REDIRECT_CODES and location:
+                current_url = urllib.parse.urljoin(current_url, location)
+                continue
+            refresh = re.search(
+                r'<meta[^>]+http-equiv=["\']?refresh["\']?[^>]+'
+                r'content=["\'][^"\']*url=([^"\'>\s]+)',
+                body,
+                re.IGNORECASE,
+            )
+            if refresh:
+                next_url = urllib.parse.urljoin(
+                    response.url,
+                    decode_html(refresh.group(1)),
+                )
+                if next_url != current_url:
+                    current_url = next_url
+                    continue
+            break
+    return fallback_candidate
+
+
+def discover_srun_local_context(
+    session: Session,
+    profile: dict[str, Any],
+    *,
+    ac_id_override: str | None = None,
+    run_probes: bool = False,
+) -> tuple[str, str, str]:
+    """Discover ac_id, client IP, and portal page URL from a SRun portal."""
+    portal_base = str(profile["portal_base"]).rstrip("/")
+    portal_cfg = profile["portal"]
+    configured_ac_id = str(portal_cfg["ac_id"])
+    ac_id = ac_id_override or configured_ac_id
+    theme = str(portal_cfg.get("theme", "pro"))
+    portal_page = str(portal_cfg.get("portal_page", "/srun_portal_pc"))
+
+    if not ac_id_override and run_probes:
+        probe_urls = [
+            str(item) for item in portal_cfg.get("ac_id_probe_urls", [])
+        ]
+        if probe_urls:
+            probed_ac_id = probe_srun_ac_id(session, probe_urls)
+            if probed_ac_id:
+                ac_id = probed_ac_id
+
+    target_url = (
+        f"{portal_base}{portal_page}?"
+        + urllib.parse.urlencode({"ac_id": ac_id, "theme": theme})
+    )
+    page_url = target_url
+    page_body = ""
+    if not ac_id_override and ac_id == configured_ac_id:
+        try:
+            response, _ = session.follow(
+                f"{portal_base}/",
+                headers={"Accept-Language": "zh-CN,zh;q=0.9"},
+            )
+            page_url = response.url
+            body = response.body.decode("utf-8-sig", "replace")
+            refresh = re.search(
+                r'<meta[^>]+http-equiv=["\']?refresh["\']?[^>]+'
+                r'content=["\'][^"\']*url=([^"\'>\s]+)',
+                body,
+                re.IGNORECASE,
+            )
+            if refresh:
+                next_url = urllib.parse.urljoin(
+                    response.url,
+                    decode_html(refresh.group(1)),
+                )
+                page_resp, _ = session.follow(
+                    next_url,
+                    headers={"Accept-Language": "zh-CN,zh;q=0.9"},
+                )
+                page_url = page_resp.url
+                page_body = page_resp.body.decode("utf-8-sig", "replace")
+            else:
+                page_body = body
+        except Exception:
+            page_body = ""
+
+    if "CONFIG" not in page_body:
+        try:
+            page_resp, _ = session.follow(
+                target_url,
+                headers={"Accept-Language": "zh-CN,zh;q=0.9"},
+            )
+            page_url = page_resp.url
+            page_body = page_resp.body.decode("utf-8-sig", "replace")
+        except Exception:
+            pass
+
+    if not ac_id_override:
+        query_ac_id = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(page_url).query
+        ).get("ac_id", [])
+        if query_ac_id and query_ac_id[0] and ac_id == configured_ac_id:
+            ac_id = query_ac_id[0]
+        acid_match = re.search(
+            r'\bacid\s*:\s*["\']([^"\']+)["\']',
+            page_body,
+        )
+        if acid_match and ac_id == configured_ac_id:
+            ac_id = acid_match.group(1)
+
+    ip_match = re.search(
+        r'\bip\s*:\s*["\']([^"\']*)["\']',
+        page_body,
+    )
+    client_ip = (
+        ip_match.group(1).strip()
+        if ip_match and ip_match.group(1).strip()
+        else local_ip_for_url(portal_base)
+    )
+    return ac_id, client_ip, page_url
+
+
+def authenticate_srun_local(
+    session: Session,
+    profile: dict[str, Any],
+    username: str,
+    *,
+    ac_id_override: str | None = None,
+) -> dict[str, Any]:
+    """Authenticate against a SRun4000 portal via local challenge-response."""
+    portal_base = str(profile["portal_base"]).rstrip("/")
+    portal_cfg = profile["portal"]
+    account = (
+        str(portal_cfg.get("account_prefix", ""))
+        + username
+        + str(portal_cfg.get("account_suffix", ""))
+    )
+
+    print(f"[1/4] 查询 SRun 在线状态：{portal_base}")
+    try:
+        current_info = get_portal_info(session, profile)
+    except Exception:
+        current_info = {}
+    if current_info.get("error") == "ok" and current_info.get("user_name"):
+        online_account = str(current_info["user_name"])
+        online_ip = str(
+            current_info.get("online_ip") or local_ip_for_url(portal_base)
+        )
+        base_input = username.split("@", 1)[0]
+        base_online = online_account.split("@", 1)[0]
+        if base_input != base_online:
+            return {
+                "success": False,
+                "code": 1,
+                "message": (
+                    f"当前 IP 已由其他账号在线：{online_account}；"
+                    "请先在门户注销"
+                ),
+                "error": "account_mismatch",
+                "user_name": online_account,
+                "online_ip": online_ip,
+            }
+        print(
+            "      本机 IP 已有在线会话，未提交密码；"
+            "这不等于账号密码登录成功"
+        )
+        return {
+            "success": True,
+            "code": 0,
+            "message": "当前已在线",
+            "user_name": online_account,
+            "online_ip": online_ip,
+        }
+
+    print("[2/4] 探测 SRun 门户与 ac_id")
+    ac_id, client_ip, portal_page_url = discover_srun_local_context(
+        session,
+        profile,
+        ac_id_override=ac_id_override,
+        run_probes=True,
+    )
+    print(f"      ac_id={ac_id}；本机 IP：{client_ip or '自动检测'}")
+
+    print("[3/4] 获取 SRun challenge 令牌")
+    password = read_secret(
+        "校园网密码（输入不回显）：",
+        "CONNECTU_PASSWORD",
+    )
+    if not password:
+        raise RuntimeError("密码为空")
+
+    challenge_url = f"{portal_base}{portal_cfg['challenge_api']}"
+    challenge_cb = f"cb_{int(time.time() * 1000)}"
+    challenge_data = request_srun_jsonp(
+        session,
+        url=challenge_url,
+        params={
+            "callback": challenge_cb,
+            "username": account,
+            "ip": client_ip,
+        },
+        callback=challenge_cb,
+        referer=portal_page_url,
+    )
+    token = str(challenge_data.get("challenge") or "")
+    if challenge_data.get("error") != "ok" or not token:
+        message = (
+            srun_error_message(challenge_data)
+            or "SRun 未返回 challenge 令牌"
+        )
+        return {
+            "success": False,
+            "code": challenge_data.get("ecode"),
+            "message": message,
+            "error": message,
+            "user_name": account,
+            "online_ip": client_ip,
+        }
+    if not client_ip and challenge_data.get("client_ip"):
+        client_ip = str(challenge_data["client_ip"])
+
+    print("[4/4] 提交 SRun 账号密码认证")
+    n_value = int(portal_cfg.get("n", 200))
+    auth_type = int(portal_cfg.get("type", 1))
+    enc_ver = str(portal_cfg.get("enc_ver", "srun_bx1"))
+    double_stack = int(portal_cfg.get("double_stack", 0))
+    hmd5 = srun_hmac_md5(password, token)
+    encoded_info = srun_encode_info(
+        {
+            "username": account,
+            "password": password,
+            "ip": client_ip,
+            "acid": ac_id,
+            "enc_ver": enc_ver,
+        },
+        token,
+    )
+    chksum_raw = (
+        f"{token}{account}{token}{hmd5}{token}{ac_id}"
+        f"{token}{client_ip}{token}{n_value}{token}{auth_type}"
+        f"{token}{encoded_info}"
+    )
+    chksum = hashlib.sha1(chksum_raw.encode("utf-8")).hexdigest()
+
+    auth_url = f"{portal_base}{portal_cfg['auth_api']}"
+    auth_cb = f"cb_{int(time.time() * 1000)}"
+    auth_data = request_srun_jsonp(
+        session,
+        url=auth_url,
+        params={
+            "callback": auth_cb,
+            "action": "login",
+            "username": account,
+            "password": f"{{MD5}}{hmd5}",
+            "os": str(portal_cfg.get("os_name", "Windows 10")),
+            "name": str(portal_cfg.get("platform_name", "Windows")),
+            "double_stack": double_stack,
+            "chksum": chksum,
+            "info": encoded_info,
+            "ac_id": ac_id,
+            "ip": client_ip,
+            "n": n_value,
+            "type": auth_type,
+        },
+        callback=auth_cb,
+        referer=portal_page_url,
+    )
+    success = (
+        auth_data.get("error") == "ok"
+        or auth_data.get("res") == "ok"
+    )
+    message = srun_error_message(auth_data)
+    if not success and str(auth_data.get("ecode") or "") == "E2808":
+        message = (
+            f"{message}（当前 ac_id={ac_id}；"
+            "若您处于无线网或特定楼宇子网，请关闭代理后重试自动探测，"
+            "或通过 --ac-id 指定实际 ac_id）"
+        )
+    verified_info: dict[str, Any] = {}
+    if success:
+        for _ in range(3):
+            try:
+                verified_info = get_portal_info(session, profile)
+            except Exception:
+                verified_info = {}
+            if verified_info.get("error") == "ok":
+                break
+            time.sleep(0.5)
+    return {
+        "success": success,
+        "code": 0 if success else auth_data.get("ecode"),
+        "message": message or ("登录成功" if success else "登录失败"),
+        "error": None if success else (message or "门户未确认登录"),
+        "suc_msg": auth_data.get("suc_msg"),
+        "user_name": str(verified_info.get("user_name") or account),
+        "online_ip": str(
+            verified_info.get("online_ip")
+            or auth_data.get("online_ip")
+            or auth_data.get("client_ip")
+            or client_ip
+        ),
+    }
+
+
 def get_sso_redirect(
     session: Session,
     profile: dict[str, Any],
@@ -2377,7 +2936,7 @@ def parse_arguments(
     argv: list[str] | None = None,
 ) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="轻量校园网认证客户端（SRun/CAS + Dr.COM）",
+        description="轻量校园网认证客户端（SRun/CAS + SRun 本地 + Dr.COM）",
         epilog=HELP_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -2465,6 +3024,11 @@ def parse_arguments(
         metavar="HOST",
         help="指定连通性检测目标，可重复使用并覆盖配置中的地址",
     )
+    parser.add_argument(
+        "--ac-id",
+        default=os.environ.get("CONNECTU_AC_ID", ""),
+        help="手动指定 SRun 认证 ac_id（覆盖配置与自动探测）",
+    )
     args = parser.parse_args(argv)
     if args.qr_timeout is not None and args.qr_timeout < 30:
         parser.error("--qr-timeout 不能小于 30 秒")
@@ -2522,10 +3086,13 @@ def main() -> int:
             f"{profile['identity_driver']}"
         )
         if profile["portal_driver"] == "srun":
-            print(
-                "扫码登录："
-                + ("启用" if profile["qr"].get("enabled") else "未启用")
-            )
+            if profile["identity_driver"] == "cas":
+                print(
+                    "扫码登录："
+                    + ("启用" if profile["qr"].get("enabled") else "未启用")
+                )
+            else:
+                print("认证模式：SRun 本地认证（challenge + xEncode）")
         else:
             print(
                 "Dr.COM 变体："
@@ -2549,8 +3116,11 @@ def main() -> int:
         return 0
 
     if args.qr:
-        if profile["portal_driver"] != "srun":
-            raise RuntimeError("当前 Dr.COM 配置不支持二维码扫码登录")
+        if (
+            profile["portal_driver"] != "srun"
+            or profile["identity_driver"] != "cas"
+        ):
+            raise RuntimeError("当前配置不支持二维码扫码登录")
         if not profile["qr"].get("enabled", False):
             raise RuntimeError(f"{profile['name']} 未启用扫码登录")
         session = Session(insecure=args.insecure)
@@ -2582,11 +3152,33 @@ def main() -> int:
                 "当前不是交互终端，请通过 "
                 "CONNECTU_USERNAME 提供账号"
             )
-        username = input("统一身份认证账号：").strip()
+        prompt_label = (
+            "校园网账号："
+            if profile["identity_driver"] == "local"
+            else "统一身份认证账号："
+        )
+        username = input(prompt_label).strip()
     if not username:
         raise RuntimeError("账号为空")
     if profile["portal_driver"] == "drcom":
         result = authenticate_drcom(session, profile, username)
+        return finalize_login(
+            session,
+            profile,
+            result,
+            skip_ping=args.no_ping,
+            ping_hosts=args.ping_hosts,
+        )
+    if (
+        profile["portal_driver"] == "srun"
+        and profile["identity_driver"] == "local"
+    ):
+        result = authenticate_srun_local(
+            session,
+            profile,
+            username,
+            ac_id_override=args.ac_id.strip() or None,
+        )
         return finalize_login(
             session,
             profile,
