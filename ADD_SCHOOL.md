@@ -13,7 +13,7 @@
 
 ## 工作流程
 
-1. 在 `schools/` 中创建 `<id>.toml`。
+1. 在 `schools/` 中创建 `<id>.toml`，或运行 `add_school.py` 自动探测。
 2. 按下方模板填写非敏感配置。
 3. 校验 TOML：
 

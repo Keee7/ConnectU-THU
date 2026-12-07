@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import getpass
 import importlib.util
 import json
@@ -22,7 +23,7 @@ CORE_PATH = PROJECT_DIR / "ConnectU.py"
 DEFAULT_SCHOOLS_DIR = PROJECT_DIR / "schools"
 HELP_EPILOG = """\
 工作流程：
-  1. 选择 SRun + CAS 或 Dr.COM；
+  1. 自动探测 SRun + CAS 或 Dr.COM，也可手动选择；
   2. 输入学校 ID、名称和认证地址；
   3. 使用本人账号、密码和 MFA 实际测试登录；
   4. 只有测试成功后才写入 schools/<id>.toml。
@@ -145,6 +146,184 @@ def infer_cas_base(redirect_url: str) -> str:
     return urllib.parse.urlunsplit(
         (parsed.scheme, parsed.netloc, base_path, "", "")
     ).rstrip("/")
+
+
+def candidate_origins(portal_base: str) -> list[str]:
+    parsed = urllib.parse.urlsplit(portal_base)
+    origins = [portal_base]
+    if parsed.hostname and parsed.port is None:
+        host = parsed.hostname
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        origins.append(
+            urllib.parse.urlunsplit(
+                (parsed.scheme, f"{host}:801", "", "", "")
+            )
+        )
+    return list(dict.fromkeys(origins))
+
+
+def detect_portal_candidates(
+    core: Any,
+    *,
+    portal_base: str,
+    insecure: bool,
+) -> list[dict[str, Any]]:
+    session = core.Session(insecure=insecure)
+    candidates: list[dict[str, Any]] = []
+    for origin in candidate_origins(portal_base):
+        try:
+            srun_url = core.append_query(
+                origin + "/v1/srun_portal_sso",
+                [("ac_id", "1"), ("theme", "basic4")],
+            )
+            response = session.request(
+                srun_url,
+                headers={"Accept": "application/json"},
+                timeout=5,
+            )
+            data = json.loads(
+                response.body.decode("utf-8", "replace")
+            )
+            if response.status == 200 and data.get("Redirect"):
+                candidates.append(
+                    {
+                        "key": "srun-cas",
+                        "label": "SRun + CAS",
+                        "driver": "srun",
+                        "variant": "",
+                        "portal_base": origin,
+                        "login_url": "",
+                        "status_url": "",
+                        "confidence": 100,
+                    }
+                )
+        except Exception:
+            pass
+
+        v1_status_url = origin + "/api/portal/v1/getinfo"
+        try:
+            response = session.request(
+                v1_status_url,
+                headers={
+                    "Accept": "application/json, text/javascript, */*; q=0.01",
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+                timeout=5,
+            )
+            data = core.parse_jsonp_object(
+                response.body.decode("utf-8", "replace")
+            )
+            if response.status == 200 and (
+                "reply_code" in data or "results" in data
+            ):
+                candidates.append(
+                    {
+                        "key": "drcom-v1",
+                        "label": "Dr.COM v1 JSON",
+                        "driver": "drcom",
+                        "variant": "v1",
+                        "portal_base": origin,
+                        "login_url": origin + "/api/portal/v1/login",
+                        "status_url": v1_status_url,
+                        "confidence": 96,
+                    }
+                )
+        except Exception:
+            pass
+
+        legacy_status_url = core.append_query(
+            origin + "/drcom/chkstatus",
+            [("callback", "dr1002")],
+        )
+        try:
+            response = session.request(
+                legacy_status_url,
+                headers={
+                    "Accept": "*/*",
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+                timeout=5,
+            )
+            data = core.parse_jsonp_object(
+                response.body.decode("utf-8", "replace"),
+                expected_callback="dr1002",
+            )
+            if response.status == 200 and (
+                "result" in data or "uid" in data
+            ):
+                candidates.append(
+                    {
+                        "key": "drcom-legacy",
+                        "label": "Dr.COM 旧式接口",
+                        "driver": "drcom",
+                        "variant": "legacy",
+                        "portal_base": origin,
+                        "login_url": origin + "/drcom/login",
+                        "status_url": origin + "/drcom/chkstatus",
+                        "confidence": 90,
+                    }
+                )
+        except Exception:
+            pass
+
+        local_ip = core.local_ip_for_url(origin)
+        load_config_params = [
+            ("callback", "dr1003"),
+            ("jsVersion", "4.1.3"),
+            (
+                "wlan_user_ip",
+                base64.b64encode(local_ip.encode()).decode()
+                if local_ip
+                else "",
+            ),
+        ]
+        load_config_url = core.append_query(
+            origin + "/eportal/portal/page/loadConfig",
+            load_config_params,
+        )
+        try:
+            response = session.request(
+                load_config_url,
+                headers={
+                    "Accept": "*/*",
+                    "Referer": origin + "/eportal/",
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+                timeout=5,
+            )
+            data = core.parse_jsonp_object(
+                response.body.decode("utf-8", "replace"),
+                expected_callback="dr1003",
+            )
+            if response.status == 200 and (
+                "data" in data or "result" in data
+            ):
+                candidates.append(
+                    {
+                        "key": "drcom-eportal",
+                        "label": "Dr.COM ePortal",
+                        "driver": "drcom",
+                        "variant": "eportal",
+                        "portal_base": origin,
+                        "login_url": origin + "/eportal/portal/login",
+                        "status_url": origin + "/drcom/chkstatus",
+                        "confidence": 88,
+                    }
+                )
+        except Exception:
+            pass
+
+    unique: dict[tuple[str, str], dict[str, Any]] = {}
+    for candidate in candidates:
+        key = (str(candidate["driver"]), str(candidate["variant"]))
+        existing = unique.get(key)
+        if existing is None or candidate["confidence"] > existing["confidence"]:
+            unique[key] = candidate
+    return sorted(
+        unique.values(),
+        key=lambda item: (-int(item["confidence"]), str(item["label"])),
+    )
 
 
 def page_supports_qr(page: str) -> bool:
@@ -722,21 +901,70 @@ def main() -> int:
         raise RuntimeError("用户取消覆盖")
 
     name = prompt("学校显示名称")
+    portal_base = normalize_portal_base(
+        prompt("校园网门户地址（例如 https://net.example.edu.cn）")
+    )
     print("\n请选择门户类型：")
+    print("  [0] 自动探测（推荐）")
     print("  [1] SRun + CAS")
     print("  [2] Dr.COM ePortal")
     print("  [3] Dr.COM 旧式接口")
     print("  [4] Dr.COM v1 JSON 接口（/api/portal/v1/login）")
     print("  [5] SRun 本地认证（challenge + xEncode）")
     while True:
-        driver_choice = input("请选择 [1-5]（回车选择 1）：").strip() or "1"
-        if driver_choice in {"1", "2", "3", "4", "5"}:
+        driver_choice = (
+            input("请选择 [0-5]（回车自动探测）：").strip() or "0"
+        )
+        if driver_choice in {"0", "1", "2", "3", "4", "5"}:
             break
-        print("请输入 1、2、3、4 或 5。")
+        print("请输入 0、1、2、3、4 或 5。")
 
-    portal_base = normalize_portal_base(
-        prompt("校园网门户地址（例如 https://net.example.edu.cn）")
-    )
+    selected_candidate: dict[str, Any] | None = None
+    if driver_choice == "0":
+        print("\n正在尝试已知门户接口……")
+        candidates = detect_portal_candidates(
+            core,
+            portal_base=portal_base,
+            insecure=args.insecure,
+        )
+        if candidates:
+            print("检测到以下门户：")
+            for index, candidate in enumerate(candidates, start=1):
+                print(
+                    f"  [{index}] {candidate['label']}"
+                    f"  {candidate['confidence']}%"
+                    f"  {candidate['portal_base']}"
+                )
+            while True:
+                raw = input(
+                    f"请选择门户 [1-{len(candidates)}]"
+                    "（回车选择 1）："
+                ).strip() or "1"
+                try:
+                    selected_index = int(raw)
+                except ValueError:
+                    print("请输入数字编号。")
+                    continue
+                if 1 <= selected_index <= len(candidates):
+                    selected_candidate = candidates[selected_index - 1]
+                    break
+                print(f"编号必须在 1 到 {len(candidates)} 之间。")
+            driver_choice = {
+                "srun-cas": "1",
+                "drcom-eportal": "2",
+                "drcom-legacy": "3",
+                "drcom-v1": "4",
+            }[str(selected_candidate["key"])]
+            portal_base = str(selected_candidate["portal_base"])
+        else:
+            print("未自动识别门户类型，请手动选择。")
+            while True:
+                driver_choice = (
+                    input("请选择 [1-5]（回车选择 1）：").strip() or "1"
+                )
+                if driver_choice in {"1", "2", "3", "4", "5"}:
+                    break
+                print("请输入 1、2、3、4 或 5。")
 
     if driver_choice == "5":
         ac_id = prompt("SRun ac_id", default="1")
@@ -792,11 +1020,17 @@ def main() -> int:
         if variant == "v1":
             login_url = prompt(
                 "Dr.COM 登录接口 URL",
-                default=portal_base + "/api/portal/v1/login",
+                default=str(
+                    (selected_candidate or {}).get("login_url")
+                    or portal_base + "/api/portal/v1/login"
+                ),
             )
             status_url = prompt(
                 "Dr.COM 在线状态接口 URL",
-                default=portal_base + "/api/portal/v1/getinfo",
+                default=str(
+                    (selected_candidate or {}).get("status_url")
+                    or portal_base + "/api/portal/v1/getinfo"
+                ),
             )
             content_type = prompt(
                 "登录请求 Content-Type（urlencoded 或 json）",
@@ -808,16 +1042,22 @@ def main() -> int:
         else:
             login_url = prompt(
                 "Dr.COM 登录接口 URL",
-                default=portal_base
-                + (
-                    "/eportal/portal/login"
-                    if variant == "eportal"
-                    else "/drcom/login"
+                default=str(
+                    (selected_candidate or {}).get("login_url")
+                    or portal_base
+                    + (
+                        "/eportal/portal/login"
+                        if variant == "eportal"
+                        else "/drcom/login"
+                    )
                 ),
             )
             status_url = prompt(
                 "Dr.COM 在线状态接口 URL",
-                default=portal_base + "/drcom/chkstatus",
+                default=str(
+                    (selected_candidate or {}).get("status_url")
+                    or portal_base + "/drcom/chkstatus"
+                ),
             )
             content_type = "urlencoded"
             domain = "default"

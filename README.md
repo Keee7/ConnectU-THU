@@ -4,12 +4,12 @@
 
 ## 当前支持高校 / Supported Universities
 
-| 高校 / University | 配置文件 / Config | 门户 / Portal | 登录能力 / Sign-in |
-|---|---|---|---|
-| 哈尔滨工业大学（深圳）<br>Harbin Institute of Technology, Shenzhen | `schools/HITSZ.toml` | SRun + CAS | 账号密码、多因子认证、学校 APP 扫码<br>Password, MFA, APP QR login |
-| 重庆大学<br>Chongqing University | `schools/CQU.toml` | Dr.COM ePortal | 本地账号密码<br>Local account and password |
-| 南京大学<br>Nanjing University | `schools/NJU.toml` | Dr.COM v1 JSON | 本地账号密码<br>Local account and password |
-| 清华大学<br>Tsinghua University | `schools/THU.toml` | SRun 本地认证 | 本地账号密码<br>Local account and password |
+| 高校 / University | 配置文件 / Config | 门户 / Portal | 登录能力 / Sign-in | 贡献者 |
+|---|---|---|---|---|
+| 哈尔滨工业大学（深圳）<br>Harbin Institute of Technology, Shenzhen | `schools/HITSZ.toml` | SRun + CAS | 账号密码、多因子认证、学校 APP 扫码<br>Password, MFA, APP QR login | @Tang-haohan |
+| 重庆大学<br>Chongqing University | `schools/CQU.toml` | Dr.COM ePortal | 本地账号密码<br>Local account and password | @za-embedded |
+| 南京大学<br>Nanjing University | `schools/NJU.toml` | Dr.COM v1 JSON | 本地账号密码<br>Local account and password | cin.get(ch) |
+| 清华大学<br>Tsinghua University | `schools/THU.toml` | SRun 本地认证 | 本地账号密码<br>Local account and password | @Keee7 |
 
 高校列表以 `schools/` 中现有配置为准，更多学校持续加入中。
 
@@ -86,6 +86,9 @@ python3 add_school.py
 
 向导支持 SRun + CAS 和 Dr.COM `legacy`/`eportal`/`v1`，要求使用本人账号实际测试，测试成功后才写入
 `schools/<id>.toml`。密码和 MFA 只保存在当前进程内存中。
+
+向导默认会尝试探测所有已支持的门户类型，并列出命中的候选；
+也可以在向导中手动选择门户。
 
 手动编写配置的完整 TOML 模板、字段说明和可交给其他 Agent 使用的提示词见：
 
